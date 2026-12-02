@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset
-from transformers import PreTrainedTokenizer
+from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 from halo.data.chat_render import (
     render_chat_template,
@@ -180,6 +180,20 @@ def _encode(tokenizer: PreTrainedTokenizer, text: str | list[str]) -> list:
     return tokenizer(text, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
 
 
+def _encode_in_backend(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> list[list[int]]:
+    """:func:`_encode`'s ids for a batch, read straight off the Rust backend's encodings, readied as the tokenizer's own
+    call readies it (no truncation or padding, its ``split_special_tokens``). Skips the Python dict the call builds
+    around every encoding."""
+    backend = tokenizer.backend_tokenizer
+    if backend.truncation is not None:
+        backend.no_truncation()
+    if backend.padding is not None:
+        backend.no_padding()
+    if backend.encode_special_tokens != tokenizer.split_special_tokens:
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+    return [encoding.ids for encoding in backend.encode_batch(texts, add_special_tokens=False)]
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -189,7 +203,8 @@ def build_text_batch_processor(
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map (``batched=True``) for raw-text (pretraining) documents: one row per document with text, a trailing
     EOS so packing keeps boundaries; an empty or non-text document writes no row. One tokenizer call per batch where it
-    encodes a batch as it encodes each text, else one per document. Each batch returns as an Arrow table at the widths
+    encodes a batch as it encodes each text, straight through the Rust backend for a library fast tokenizer, else one
+    call per document. Each batch returns as an Arrow table at the widths
     datasets' writer gives these columns (int32 ids, an int8 mask), the all-ones mask built from the row lengths rather
     than by the tokenizer and then as Python lists. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it)."""
@@ -197,11 +212,15 @@ def build_text_batch_processor(
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
     encodes_batches = _encodes_a_batch_alike(tokenizer)
+    # type(), not isinstance(): a backend proxy such as gigatoken's reports the wrapped class.
+    in_backend = encodes_batches and issubclass(type(tokenizer), PreTrainedTokenizerFast)
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         column = batch.get(text_field)
         texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
-        if encodes_batches:
+        if in_backend:
+            encoded = _encode_in_backend(tokenizer, texts) if texts else []
+        elif encodes_batches:
             encoded = _encode(tokenizer, texts) if texts else []
         else:
             encoded = [_encode(tokenizer, text) for text in texts]

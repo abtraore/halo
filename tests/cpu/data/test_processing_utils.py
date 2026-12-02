@@ -368,6 +368,19 @@ def test_text_batch_processor_reads_a_batch_formatted_as_arrays():
     assert len(out) == 2
 
 
+def test_the_backend_path_encodes_as_the_tokenizers_own_call_after_any_earlier_call():
+    """A call with truncation or padding leaves that state on the Rust backend; the text map, reading the backend
+    directly, must clear it as the tokenizer's own call does, and keep its special-token setting."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    tokenizer("a b c d e f g", truncation=True, max_length=2, padding="max_length")
+    texts = ["a b c d e f g", "b <eos> c", "g g g g g g g g g"]
+    for split_special_tokens in (False, True):
+        tokenizer.split_special_tokens = split_special_tokens
+        out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)({"text": texts})
+        expected = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+        assert out.column("input_ids").to_pylist() == expected
+
+
 def test_a_tokenizer_overriding_its_call_is_called_once_per_document():
     """A class overriding ``__call__`` may treat one text and a batch apart too."""
     tokenizer = word_level_tokenizer(_TEXT_WORDS)
