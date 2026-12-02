@@ -9,10 +9,12 @@ import os
 import shutil
 import types
 import uuid
+import weakref
 from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -27,7 +29,12 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
-from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.pipeline.rejected_rows import (
+    dataset_total_size,
+    is_valid_example,
+    report_rejected_rows,
+    valid_token_row_mask,
+)
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -38,11 +45,14 @@ from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_m
 
 logger = logging.getLogger(__name__)
 
-# Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
-_scratch_cache_dir: str | None = None
-
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
 _PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+
+# Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
+_scratch_cache_dir: str | None = None
+# Every live multi-worker map callable by its cache name: a worker forked while its map runs finds it here. Weak, so an
+# entry leaves with its map.
+_live_map_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -132,24 +142,40 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
-    """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
+    """The bare callable a :class:`_ShippedOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
 
 
-class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+def _inherited_map_callable(cache_key: str) -> Callable:
+    """The bare callable a worker forked from the map's process holds already."""
+    wrapper = _live_map_callables.get(cache_key)
+    if wrapper is None:
+        raise RuntimeError(
+            f"This map worker holds no callable under {cache_key!r}: its pool forked before the map built it. "
+            f"Run the map in a pool its own call creates, as Dataset.map does."
+        )
+    return wrapper._fn
+
+
+class _ShippedOnceCallable:
+    """A multi-worker map callable shipped once: ``datasets`` pickles the callable into each task serially, about a
+    second each for a captured tokenizer. Under the fork start method a task carries only the cache name and the
+    worker reads the callable from the memory it forked with: unpickling rebuilds a tokenizer, several times slower
+    than pickling it, in every worker at once. Otherwise the callable is pickled once, ``cache_key`` riding along so
+    the fingerprint ``datasets`` takes of the bytes, which hold no helper's source, changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
         self._payload: bytes | None = None
+        _live_map_callables[cache_key] = self
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
+        if multiprocess.get_start_method() == "fork" and _live_map_callables.get(self._cache_key) is self:
+            return _inherited_map_callable, (self._cache_key,)
         if self._payload is None:
             # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
             self._payload = bytes(ForkingPickler.dumps(self._fn))
@@ -217,7 +243,7 @@ def _cached_map_or_filter(
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
-        fn = _PickledOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
+        fn = _ShippedOnceCallable(fn, op_kwargs.pop("fn_kwargs", None), cache_file_name)
 
     run_operation = getattr(dataset, operation)
     if operation == "map" and isinstance(dataset, DatasetDict):
@@ -257,6 +283,62 @@ def coordinated_filter(
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: a deterministically-cached ``dataset.filter``."""
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
+
+
+def _is_integer_list(field_type: pa.DataType) -> bool:
+    return (pa.types.is_list(field_type) or pa.types.is_large_list(field_type)) and pa.types.is_integer(
+        field_type.value_type
+    )
+
+
+def _token_mask_columns_of(schema: pa.Schema, filter_field: str) -> tuple[str, ...] | None:
+    if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
+        return None
+    if "attention_mask" not in schema.names:
+        return (filter_field,)
+    return (filter_field, "attention_mask") if _is_integer_list(schema.field("attention_mask").type) else None
+
+
+def _with_format_of(
+    dataset: Dataset | DatasetDict, source: Dataset | DatasetDict, added_columns: list[str] | None = None
+) -> Dataset | DatasetDict:
+    """``dataset`` in the format ``source`` has, split by split, its format columns joined by ``added_columns``."""
+    if isinstance(dataset, DatasetDict):
+        return DatasetDict(
+            {name: _with_format_of(split, source[name], added_columns) for name, split in dataset.items()}
+        )
+    fmt = source.format
+    return dataset.with_format(
+        fmt["type"],
+        columns=fmt["columns"] + (added_columns or []),
+        output_all_columns=fmt["output_all_columns"],
+        **fmt["format_kwargs"],
+    )
+
+
+def coordinated_drop_rejected_rows(
+    dataset: Dataset | DatasetDict,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: :func:`coordinated_filter` keeping the rows :func:`is_valid_example` keeps. Where every split holds
+    token-id lists at ``filter_field``, the check runs batch-wise on the Arrow buffers (:func:`valid_token_row_mask`):
+    turning each row's lists into Python objects is otherwise nearly the filter's whole cost."""
+    splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
+    found = {_token_mask_columns_of(split.features.arrow_schema, filter_field) for split in splits}
+    if len(found) != 1 or None in found:
+        predicate = functools.partial(is_valid_example, filter_field=filter_field)
+        return coordinated_filter(dataset, predicate, desc=desc, num_proc=num_proc)
+    filtered = coordinated_filter(
+        dataset.with_format("arrow"),
+        valid_token_row_mask,
+        desc=desc,
+        num_proc=num_proc,
+        batched=True,
+        input_columns=list(found.pop()),
+    )
+    return _with_format_of(filtered, dataset)
 
 
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
@@ -412,11 +494,8 @@ def coordinated_map_and_filter(
         cache_key_extras=cache_key_extras,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    filtered = coordinated_drop_rejected_rows(
+        processed, filter_field, desc=f"filtering rejected {filter_field}", num_proc=num_proc
     )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
@@ -454,7 +533,7 @@ def coordinated_pack(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
     if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+        pack = _ShippedOnceCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
@@ -467,11 +546,5 @@ def coordinated_pack(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
-    source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
-    return packed.with_format(
-        source_format["type"],
-        columns=source_format["columns"] + added,
-        output_all_columns=source_format["output_all_columns"],
-        **source_format["format_kwargs"],
-    )
+    return _with_format_of(packed, documents, added)

@@ -3,6 +3,9 @@
 import logging
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.runtime.ranks import is_local_main_process
@@ -61,6 +64,30 @@ def is_valid_example(row: dict[str, Any], filter_field: str = "input_ids") -> bo
         return False
     mask = row.get("attention_mask")
     return mask is None or any(mask)
+
+
+def _holds_nonzero(lists: pa.Array) -> np.ndarray:
+    """Per row of a list array, whether it holds a non-zero value; a null row counts as holding one, as a missing
+    mask does in :func:`is_valid_example`."""
+    offsets = lists.offsets.to_numpy()
+    start = offsets[0]
+    values = lists.values.slice(start, offsets[-1] - start)
+    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+    counts = np.concatenate(([0], np.cumsum(nonzero)))
+    held = counts[offsets[1:] - start] > counts[offsets[:-1] - start]
+    return held | lists.is_null().to_numpy(zero_copy_only=False)
+
+
+def valid_token_row_mask(
+    input_ids: pa.Array | pa.ChunkedArray, attention_mask: pa.Array | pa.ChunkedArray | None = None
+) -> np.ndarray:
+    """:func:`is_valid_example` over a batch of token-id list columns at once, read off their Arrow buffers instead of
+    one Python row each: ids that are not null or empty, and a mask, where given, holding a non-zero."""
+    keep = pc.fill_null(pc.list_value_length(input_ids), 0).to_numpy() > 0
+    if attention_mask is not None:
+        chunks = attention_mask.chunks if isinstance(attention_mask, pa.ChunkedArray) else [attention_mask]
+        keep &= np.concatenate([_holds_nonzero(chunk) for chunk in chunks] or [np.ones(0, bool)])
+    return keep
 
 
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:

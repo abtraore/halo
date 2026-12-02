@@ -1,4 +1,4 @@
-"""Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
+"""Text row processors: the chat render and tokenization a coordinated map runs over a text corpus, per row or batch."""
 
 import functools
 from collections.abc import Callable
@@ -152,31 +152,30 @@ def build_chat_row_processor(
     return process_row
 
 
-def build_text_row_processor(
+def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Row map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries, the typed
-    rejection row for empty text. ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split``
-    keeps it, ``bfd`` drops it)."""
-    eos_id = tokenizer.eos_token_id
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched map (``batched=True``) for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS
+    per document so packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing
+    leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
+    eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
+    # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
+    cap = max_length - len(eos) if truncate else None
 
-    def process_row(row: dict[str, Any]) -> dict[str, Any]:
-        text = row.get(text_field)
-        if not isinstance(text, str) or not text:
-            return build_rejection_row()
-        ids = tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"]
-        add_eos = append_eos and eos_id is not None
-        # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
-        if truncate:
-            cap = max_length - 1 if add_eos else max_length
-            if len(ids) > cap:
-                ids = ids[:cap]
-        if add_eos:
-            ids = ids + [eos_id]
-        return {"input_ids": ids, "attention_mask": [1] * len(ids)}
+    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+        texts = batch[text_field] if text_field in batch else [None] * len(next(iter(batch.values())))
+        kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
+        rejected = build_rejection_row()
+        input_ids, attention_mask = [rejected["input_ids"]] * len(texts), [rejected["attention_mask"]] * len(texts)
+        if kept:
+            encoded = tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
+            for i, ids in zip(kept, encoded, strict=True):
+                input_ids[i] = ids[:cap] + eos
+                attention_mask[i] = [1] * len(input_ids[i])
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
 
-    return process_row
+    return process_batch

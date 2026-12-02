@@ -277,10 +277,14 @@ DeepEP/NCCL process groups (unpicklable, so the map dies mid-pass).
 tunables through `fn_kwargs` also puts them in the cache key, which values read off `self` never
 reach.
 
-At `num_proc > 1` both seams pickle the callable once per call, its `fn_kwargs` bound, and every
-worker task carries those bytes. `datasets` otherwise pickles the callable into each task one after
-another in the calling process, whatever the dataset size: about 1.2 s of dill per task for a captured
-Qwen3 tokenizer, 3.6 s for Gemma 4. The key reads the bare callable, so every rank names the same cache
+At `num_proc > 1` both seams ship the callable once per call, its `fn_kwargs` bound. Where the
+workers fork (`multiprocess`'s `fork` start method, its Linux default), a task carries only the
+callable's cache name and each worker reads the callable from the memory it forked with, so no worker
+unpickles a captured tokenizer: 0.3 s for Inkling 2's on an idle core, 0.9 s with 16 workers unpickling
+at once. Under another start method the callable is pickled once and every worker task carries those
+bytes. `datasets` otherwise pickles the callable into each task one after another in the calling
+process, whatever the dataset size: about 1.2 s of dill per task for a captured Qwen3 tokenizer, 3.6 s
+for Gemma 4. The key reads the bare callable, so every rank names the same cache
 file whatever worker count it maps with.
 
 The key (`halo/data/pipeline/map_cache_key.py`) hashes the callable's source plus the source of every

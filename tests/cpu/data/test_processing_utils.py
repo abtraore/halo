@@ -7,7 +7,7 @@ import pytest
 from datasets import Dataset
 
 from halo.data.conversation import resolve_json_value
-from halo.data.pipeline import vlm_rows
+from halo.data.pipeline import map_cache_key, vlm_rows
 from halo.data.pipeline.map_cache_key import function_cache_id, kwargs_fingerprint, map_cache_file_name
 from halo.data.pipeline.preferences import (
     prepare_generative_dataset,
@@ -16,6 +16,7 @@ from halo.data.pipeline.preferences import (
 )
 from halo.data.pipeline.text_rows import (
     build_chat_row_processor,
+    build_text_batch_processor,
     prepare_generative_row,
     render_row_conversation,
     text_render_kwargs,
@@ -287,6 +288,46 @@ def test_preference_helper_parses_json_tools():
         tools_field="tool_specs",
     )
     assert all(c.get("tools") == tools for c in tokenizer.calls)
+
+
+_TEXT_WORDS = ("a", "b", "c", "d", "e", "f", "g")
+
+
+@pytest.mark.parametrize(
+    ("append_eos", "truncate"), [(True, True), (True, False), (False, True)], ids=["eos-capped", "eos-uncut", "no-eos"]
+)
+def test_text_batch_processor_matches_one_call_per_document(append_eos, truncate):
+    """Each document's ids are its own tokenizer call's, capped at max_length with the EOS slot reserved, and an empty
+    or non-text document becomes the typed rejection row, in place."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    texts = ["a b c d e f g", "", None, "b a", "g " * 9, "c d e f"]
+    process = build_text_batch_processor(tokenizer, max_length=4, append_eos=append_eos, truncate=truncate)
+
+    out = process({"id": list(range(len(texts))), "text": texts})
+
+    eos = [tokenizer.eos_token_id] if append_eos else []
+    expected = {"input_ids": [], "attention_mask": []}
+    for text in texts:
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
+        ids = (ids[: 4 - len(eos)] if truncate else ids) + eos if text else [0]
+        expected["input_ids"].append(ids)
+        expected["attention_mask"].append([1] * len(ids) if text else [0])
+    assert out == expected
+
+
+def test_text_batch_processor_rejects_every_row_of_a_batch_without_the_text_field():
+    """A missing ``text_field`` rejects each row, so the bake's empty-split refusal names the field."""
+    process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, text_field="body")
+    assert process({"text": ["a b", "c"]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
+
+
+def test_the_text_batch_processor_cache_key_sees_every_captured_value(caplog, monkeypatch):
+    """A captured value the key cannot fingerprint would leave stale rows after it changed, and warns."""
+    monkeypatch.setattr(map_cache_key, "_unfingerprintable_warned", set())  # warned once per process otherwise
+    process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8)
+    with caplog.at_level("WARNING", logger="halo.data.pipeline.map_cache_key"):
+        map_cache_file_name("map", process, Dataset.from_dict({"text": ["a"]}), "text", {"batched": True})
+    assert "cannot fingerprint" not in caplog.text
 
 
 def test_prepare_generative_row_threads_tools():

@@ -5,11 +5,18 @@
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 
+import halo.data.pipeline.coordinated_map as coordination
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation, build_rejection_row, is_valid_example
+from halo.data.pipeline.coordinated_map import coordinated_drop_rejected_rows, coordinated_map_and_filter
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
+from halo.data.pipeline.rejected_rows import (
+    blank_conversation,
+    build_rejection_row,
+    is_valid_example,
+    valid_token_row_mask,
+)
 from halo.data.pipeline.text_rows import build_chat_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset, tokenize_vlm_dataset
@@ -38,6 +45,9 @@ class _WordTokenizer:
         return self.vocab_size
 
     def __call__(self, text, add_special_tokens=True, truncation=False, padding=False, max_length=None, **kwargs):
+        if isinstance(text, list):
+            rows = [self(one, truncation=truncation, max_length=max_length) for one in text]
+            return {key: [row[key] for row in rows] for key in ("input_ids", "attention_mask")}
         ids = [2 + (i % 97) for i, _ in enumerate(text.split())]
         if truncation and max_length is not None:
             ids = ids[:max_length]
@@ -123,6 +133,72 @@ def test_is_valid_example_blank_string_and_conversation_sentinels():
     )
 
 
+# Every case is_valid_example tells apart on token-id lists.
+_TOKEN_ROWS = [
+    {"input_ids": [1, 2], "attention_mask": [1, 1]},
+    {"input_ids": [1, 2, 0], "attention_mask": [1, 1, 0]},
+    {"input_ids": [2], "attention_mask": [0]},  # the rejection row
+    {"input_ids": [], "attention_mask": []},
+    {"input_ids": None, "attention_mask": None},
+    {"input_ids": [5], "attention_mask": None},  # a row without a mask is judged by its ids
+    {"input_ids": [], "attention_mask": [1]},
+    {"input_ids": [5, 6], "attention_mask": [0, 0]},
+    {"input_ids": [5, 6], "attention_mask": [0, 1]},
+    {"input_ids": [5], "attention_mask": [None]},
+    {"input_ids": [None], "attention_mask": [1]},
+]
+
+
+def _sliced_chunks(rows: list[dict]) -> pa.Table:
+    """``rows`` three times over, in chunks that start mid-way through their list values, as dataset batches do."""
+    table = pa.Table.from_pylist(rows * 3)
+    return pa.concat_tables([table.slice(1, 7), table.slice(8, 13), table.slice(21)])
+
+
+@pytest.mark.parametrize("with_mask", [True, False], ids=["with-mask", "ids-only"])
+def test_valid_token_row_mask_matches_the_row_predicate(with_mask):
+    table = _sliced_chunks(_TOKEN_ROWS)
+    if not with_mask:
+        table = table.drop_columns(["attention_mask"])
+    columns = [table["input_ids"], table["attention_mask"]] if with_mask else [table["input_ids"]]
+
+    assert valid_token_row_mask(*columns).tolist() == [is_valid_example(row) for row in table.to_pylist()]
+
+
+@pytest.mark.parametrize("as_dict", [False, True], ids=["dataset", "dataset-dict"])
+def test_drop_rejected_rows_keeps_the_row_predicate_rows_and_the_format(as_dict):
+    """The Arrow path keeps exactly the rows the per-row filter keeps, in order, across workers and splits, and hands
+    the dataset back in its own format, stamped with the rank-stable key the next coordinated operation names its
+    cache by."""
+    rows = [{**row, "position": i} for i, row in enumerate(_TOKEN_ROWS * 300)]
+    dataset = Dataset.from_list(rows).with_format("numpy", columns=["position"], output_all_columns=True)
+    source = DatasetDict({"train": dataset, "test": dataset.select(range(0, 80, 2))}) if as_dict else dataset
+
+    result = coordinated_drop_rejected_rows(source, desc="drop rejected rows", num_proc=2)
+
+    for name in ("train", "test") if as_dict else (None,):
+        kept, expected = (result[name], source[name]) if name else (result, source)
+        assert kept.format == expected.format
+        assert getattr(kept, CACHE_KEY_ATTR, None)
+        assert kept.with_format(None).to_list() == [row for row in expected.with_format(None) if is_valid_example(row)]
+
+
+def test_token_id_columns_never_reach_the_per_row_predicate(monkeypatch):
+    """A token-id column takes the Arrow path, while a string column still takes the per-row predicate."""
+    kept = sum(is_valid_example(row) for row in _TOKEN_ROWS) * 10
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the per-row predicate ran")
+
+    monkeypatch.setattr(coordination, "is_valid_example", refuse)
+    tokens = Dataset.from_list(_TOKEN_ROWS * 10)
+    assert len(coordinated_drop_rejected_rows(tokens, desc="arrow path", num_proc=2)) == kept
+    with pytest.raises(AssertionError, match="per-row predicate"):
+        coordinated_drop_rejected_rows(
+            Dataset.from_dict({"prompt": ["a", ""]}), filter_field="prompt", desc="row path", num_proc=1
+        )
+
+
 def test_blank_conversation_keeps_the_content_shape_and_is_dropped():
     """A string beside the real rows' part lists cannot share one Arrow column, so blanked text parts stay parts. A
     non-text part cannot be blanked into something the filter drops, so it is refused."""
@@ -163,7 +239,7 @@ def test_map_and_filter_survives_all_rejected_writer_batch():
 
 
 def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
-    """The same writer-batch shape through the preprocessing text path, where build_text_row_processor rejects empty
+    """The same writer-batch shape through the preprocessing text path, where build_text_batch_processor rejects empty
     documents."""
     dataset = Dataset.from_dict({"text": [""] * _NUM_REJECTED + ["a few real words here"] * _NUM_VALID})
     config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2)

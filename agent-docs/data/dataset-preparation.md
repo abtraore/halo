@@ -271,9 +271,16 @@ copies, plus the baked dataset for an S3 or Hub output. The directory is named a
 output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
 width of `input_ids` (`int32`).
 
-A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
+A map's callable is shipped once per map, not per worker task (`_ShippedOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
+
+`--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
+`halo/data/pipeline/text_rows.py`), with the ids one call per document gives. The filter dropping rejected rows
+(`coordinated_drop_rejected_rows`) checks a token-id column on its Arrow buffers, a batch at a time
+(`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps; a column of another type, such as an RL
+prompt, takes `is_valid_example` row by row, which costs about seven times as much on token ids. On 100,000 FineWeb
+rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 9.4 s and filter it in 0.4 s.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

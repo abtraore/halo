@@ -37,6 +37,7 @@ COLLECTIVE_CALLEES = frozenset(
         "coordinated_map",
         "coordinated_filter",
         "coordinated_map_and_filter",
+        "coordinated_drop_rejected_rows",
         "coordinated_pack",
         "is_sharded_dataset_across_ranks",
         "share_s3_control_files",

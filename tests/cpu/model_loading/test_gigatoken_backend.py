@@ -232,5 +232,20 @@ def test_a_backend_that_diverges_on_special_tokens_is_rejected(monkeypatch):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
 
 
+def test_a_backend_that_diverges_only_on_a_batch_is_rejected(monkeypatch):
+    """The text bake encodes a whole map batch in one call, so a backend faithful one text at a time but not on a
+    batch would bake shifted rows."""
+    monkeypatch.setattr(
+        tb,
+        "gigatoken",
+        _FakeGigatoken(
+            corrupt=lambda ids, kw: [row[::-1] for row in ids] if ids and isinstance(ids[0], list) else ids
+        ),
+    )
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    with pytest.raises(ValueError, match="on a batch"):
+        tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
