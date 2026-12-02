@@ -6,6 +6,8 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -159,6 +161,15 @@ def _encodes_a_batch_alike(tokenizer: PreTrainedTokenizer) -> bool:
     may treat one text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string only)."""
     owner = next((cls for cls in tokenizer.__class__.__mro__ if "_encode_plus" in vars(cls)), None)
     return owner is not None and owner.__module__.startswith("transformers.tokenization_")
+
+
+def text_row_costs(dataset: Dataset, text_field: str) -> np.ndarray:
+    """Each row's share of :func:`build_text_batch_processor`'s work, for a balanced map: its text bytes, plus one for
+    the row. Read off the Arrow column, through the dataset's indices where it has them."""
+    lengths = pc.binary_length(dataset.data.column(text_field))
+    if dataset._indices is not None:
+        lengths = lengths.take(dataset._indices.column(0))
+    return pc.fill_null(lengths, 0).to_numpy() + 1
 
 
 def _encode(tokenizer: PreTrainedTokenizer, text: str | list[str]) -> list:

@@ -289,6 +289,14 @@ def test_tokenize_dataset_text_mode_keeps_its_schema_when_a_worker_maps_no_docum
     assert tokenized[0]["input_ids"] == [2, 3, 4, 5, 6, _WordTokenizer.eos_token_id]
 
 
+@pytest.mark.parametrize("text", [None, 7], ids=["missing-column", "integer-column"])
+def test_tokenize_dataset_text_mode_refuses_a_text_field_holding_no_strings(text):
+    dataset = Dataset.from_dict({"body": ["real words"] * 4, **({"text": [text] * 4} if text is not None else {})})
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=1)
+    with pytest.raises(ValueError, match="no string column 'text'"):
+        tokenize_dataset(dataset, _WordTokenizer(), config)
+
+
 def test_tokenize_dataset_all_rejected_still_fails_loud():
     """A split whose every row is rejected raises and does not train on nothing."""
     dataset = Dataset.from_dict({"text": ["", "", ""]})

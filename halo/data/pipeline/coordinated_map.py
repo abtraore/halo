@@ -31,6 +31,7 @@ from halo.data.pipeline.map_cache_key import (
 )
 from halo.data.pipeline.rejected_rows import (
     dataset_total_size,
+    find_token_mask_columns,
     is_valid_example,
     report_rejected_rows,
     valid_token_row_mask,
@@ -45,8 +46,11 @@ from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_m
 
 logger = logging.getLogger(__name__)
 
-# The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# The rows datasets' batched map hands a function at a time by default; TRL's ``pack_dataset`` packs each such batch
+# as one unit.
+_MAP_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+# Rows per run of a balanced map: enough runs that equal-cost runs even out across any worker count.
+_BALANCED_RUN_ROWS = 64
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
@@ -285,25 +289,6 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
-def _is_integer_list(field_type: pa.DataType) -> bool:
-    return (pa.types.is_list(field_type) or pa.types.is_large_list(field_type)) and pa.types.is_integer(
-        field_type.value_type
-    )
-
-
-def _token_mask_columns_of(split: Dataset, filter_field: str) -> tuple[str, ...] | None:
-    """The columns :func:`valid_token_row_mask` reads in ``split``, or None where the per-row predicate must judge it:
-    a column that is not token ids, or rows it would see as arrays or through a transform rather than Python lists."""
-    schema = split.features.arrow_schema
-    if split.format["type"] not in (None, "python"):
-        return None
-    if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
-        return None
-    if "attention_mask" not in schema.names:
-        return (filter_field,)
-    return (filter_field, "attention_mask") if _is_integer_list(schema.field("attention_mask").type) else None
-
-
 def _with_format_of(dataset: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
     """``dataset`` in the format ``source`` has, split by split. The column list is read unexpanded, as an unset list
     formats the columns later operations add and an explicit one does not."""
@@ -328,7 +313,7 @@ def coordinated_drop_rejected_rows(
     token-id lists at ``filter_field``, the check runs batch-wise on the Arrow buffers (:func:`valid_token_row_mask`):
     turning each row's lists into Python objects is otherwise nearly the filter's whole cost."""
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    found = {_token_mask_columns_of(split, filter_field) for split in splits}
+    found = {find_token_mask_columns(split, filter_field) for split in splits}
     if len(found) != 1 or None in found:
         predicate = functools.partial(is_valid_example, filter_field=filter_field)
         return coordinated_filter(dataset, predicate, desc=desc, num_proc=num_proc)
@@ -504,11 +489,76 @@ def coordinated_map_and_filter(
     return filtered
 
 
+def _balanced_runs(costs: np.ndarray, run_rows: int) -> Dataset:
+    """Contiguous ``start``/``stop`` runs of rows of about equal total ``costs``, as many as runs of ``run_rows`` rows
+    would make. datasets hands each worker an equal count of them, so every worker count gets an even share, and the
+    cuts depend on the rows alone: alike on every rank, and on a resume at another worker count."""
+    count = max(1, -(-len(costs) // run_rows))
+    ends = np.searchsorted(np.cumsum(costs), np.arange(1, count) * costs.sum() / count, side="right")
+    edges = np.concatenate(([0], ends, [len(costs)]))
+    return Dataset.from_dict({"start": edges[:-1], "stop": edges[1:]})
+
+
+def _map_runs(runs: dict[str, list], rows: Dataset, map_fn: Callable) -> Any:
+    """``map_fn`` over consecutive ``start``/``stop`` runs of ``rows``, handed as one batch in their format."""
+    return map_fn(rows[runs["start"][0] : runs["stop"][-1]])
+
+
+def coordinated_balanced_map(
+    dataset: Dataset,
+    map_fn: Callable,
+    row_costs: np.ndarray,
+    columns: list[str],
+    desc: str,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset:
+    """COLLECTIVE: a batched :func:`coordinated_map` of ``map_fn`` over ``dataset`` that drops every source column, its
+    workers taking runs of rows of about equal total ``row_costs`` where datasets would give each an equal row count, so
+    no worker waits on a heavy one. ``map_fn`` sees the ``columns`` it reads, about a default batch of rows per call, and
+    the rows come back in order. For a ``map_fn`` whose rows depend on their own input rows alone, as its batches are cut
+    where the runs fall. Its cache name holds the run size, so it never completes the shards of a plain map."""
+    map_kwargs = {"batched": True, "remove_columns": list(dataset.column_names)}
+    cache_key_extras = {"balanced_run_rows": _BALANCED_RUN_ROWS}
+    if not _maps_in_workers(num_proc) or not len(dataset):
+        return coordinated_map(
+            dataset, map_fn, desc=desc, num_proc=num_proc, cache_key_extras=cache_key_extras, **map_kwargs
+        )
+    costs = np.asarray(row_costs, dtype=np.float64)
+    if costs.shape != (len(dataset),) or (costs < 0).any():
+        raise ValueError(
+            f"row_costs holds {costs.size} values for {len(dataset)} rows, or a negative one: a balanced map needs "
+            f"one non-negative cost per row, or it drops or repeats rows."
+        )
+    operation_name = f"map operation ({desc})"
+    reject_self_capturing_fn(map_fn, num_proc, operation_name)
+    cache_file_name = map_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras=cache_key_extras)
+    runs = _balanced_runs(costs, _BALANCED_RUN_ROWS)
+    num_proc = max(1, min(num_proc, len(runs)))  # no idle worker, and no datasets warning about one
+    run_map = _ShippedOnceCallable(
+        functools.partial(_map_runs, rows=dataset.select_columns(columns), map_fn=map_fn), None, cache_file_name
+    )
+
+    def map_runs(**operation_kwargs) -> Dataset:
+        # A call takes about a default batch of rows; where the calls cut a worker's runs changes no row.
+        return runs.map(
+            run_map,
+            batched=True,
+            batch_size=max(1, _MAP_BATCH_ROWS // _BALANCED_RUN_ROWS),
+            remove_columns=["start", "stop"],
+            desc=desc,
+            **operation_kwargs,
+        )
+
+    return coordinated_dataset_operation(
+        map_runs, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
+    )
+
+
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+    """Packed rows of each ``_MAP_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     packer = _TRL_PACKERS[strategy]
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables([packer(rows[start : start + _MAP_BATCH_ROWS], seq_length) for start in starts])
 
 
 def coordinated_pack(
@@ -529,7 +579,7 @@ def coordinated_pack(
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _MAP_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy

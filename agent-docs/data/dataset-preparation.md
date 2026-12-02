@@ -278,7 +278,12 @@ rows and 50 s as packed text.
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
 `halo/data/pipeline/text_rows.py`), with the ids one call per document gives, and writes no row for an empty document,
 so a text bake runs no filter after its map. Each batch returns as an Arrow table, its all-ones attention mask built
-from the row lengths rather than by the tokenizer. A tokenizer whose model class overrides `_encode_plus` can encode one
+from the row lengths rather than by the tokenizer. The map is `coordinated_balanced_map`
+(`halo/data/pipeline/coordinated_map.py`): it cuts the documents into runs of about 64 with equal text bytes, and
+`datasets` hands each worker an equal count of runs, so every worker tokenizes about an equal share of the text where
+an equal count of rows would leave the others waiting on the one with the longest documents. The cuts depend on the
+rows alone, alike on every rank and on a resume at another worker count, and the rows come back in order. Its cache
+name holds the run size, so it never completes the shards a plain map left. A tokenizer whose model class overrides `_encode_plus` can encode one
 text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only), so it is called once per
 document. On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 8.6 s.
 

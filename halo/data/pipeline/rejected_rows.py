@@ -90,6 +90,26 @@ def valid_token_row_mask(
     return keep
 
 
+def _is_integer_list(field_type: pa.DataType) -> bool:
+    return (pa.types.is_list(field_type) or pa.types.is_large_list(field_type)) and pa.types.is_integer(
+        field_type.value_type
+    )
+
+
+def find_token_mask_columns(split: Dataset, filter_field: str) -> tuple[str, ...] | None:
+    """The columns :func:`valid_token_row_mask` reads in ``split``, or None where :func:`is_valid_example` must judge
+    it row by row: a column that is not token ids, or rows it would see as arrays or through a transform rather than
+    Python lists."""
+    schema = split.features.arrow_schema
+    if split.format["type"] not in (None, "python"):
+        return None
+    if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
+        return None
+    if "attention_mask" not in schema.names:
+        return (filter_field,)
+    return (filter_field, "attention_mask") if _is_integer_list(schema.field("attention_mask").type) else None
+
+
 def dataset_total_size(dataset: Dataset | DatasetDict) -> int:
     if isinstance(dataset, Dataset):
         return len(dataset)

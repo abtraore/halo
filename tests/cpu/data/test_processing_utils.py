@@ -21,6 +21,7 @@ from halo.data.pipeline.text_rows import (
     prepare_generative_row,
     render_row_conversation,
     text_render_kwargs,
+    text_row_costs,
 )
 from halo.data.pipeline.vlm_rows import build_vlm_row_processor
 from tests.common.effort_templates import LEVEL_LINES, QWEN3_6_EFFORT_TEMPLATE
@@ -321,6 +322,14 @@ def test_text_batch_processor_writes_no_row_for_a_batch_without_the_text_field()
     """A missing ``text_field`` leaves every row out, so the bake's empty-split refusal names the field."""
     process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, text_field="body")
     assert process({"text": ["a b", "c"]}).to_pydict() == {"input_ids": [], "attention_mask": []}
+
+
+def test_text_row_costs_follow_the_rows_a_dataset_shows():
+    """A shuffled or selected split reads through its indices: the costs line up with its rows, not the table's."""
+    dataset = Dataset.from_dict({"text": ["a", "bb bb", None, "ccc ccc ccc", "é"]})
+    for view in (dataset, dataset.shuffle(seed=3), dataset.select([4, 0, 3])):
+        expected = [len((row["text"] or "").encode()) + 1 for row in view]
+        assert text_row_costs(view, "text").tolist() == expected
 
 
 def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
