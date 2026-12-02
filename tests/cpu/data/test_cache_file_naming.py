@@ -1,6 +1,8 @@
 #!/usr/bin/env python
 import ast
 import inspect
+import subprocess
+import sys
 
 import pytest
 from datasets import Dataset, DatasetDict
@@ -337,6 +339,44 @@ def test_tokenizer_content_sig_ignores_per_call_padding_and_truncation():
     assert kwargs_fingerprint({"tokenizer": tokenizer}) == kwargs_fingerprint(
         {"tokenizer": load_cached_tokenizer(QWEN3_0_6B)}
     ), "a used tokenizer keyed a different cache than a freshly loaded one"
+
+
+_SERIALIZED_TEMPLATE_PROBE = """
+import hashlib
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.processors import TemplateProcessing
+vocab = {f"w{i}": i for i in range(64)}
+backend = Tokenizer(WordLevel(vocab=vocab, unk_token="w0"))
+backend.post_processor = TemplateProcessing(
+    single="w1 $A w2", pair="w1 $A w2 $B:1 w3:1", special_tokens=[(f"w{i}", i) for i in range(1, 40)]
+)
+print(hashlib.md5(backend.to_str().encode()).hexdigest())
+"""
+
+
+def test_the_signature_reads_a_backends_state_off_its_text():
+    """The serializer writes the per-call keys first, so the signature blanks them without parsing the vocab; a
+    tokenizer whose text opened otherwise would fall back to the slower full parse without a word."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    text = tokenizer.backend_tokenizer.to_str()
+    assert map_cache_key._without_call_state(text) is not None
+    tokenizer("halo halo halo", truncation=True, max_length=4, padding="max_length")
+    assert map_cache_key._without_call_state(tokenizer.backend_tokenizer.to_str()) == (
+        map_cache_key._without_call_state(text)
+    )
+
+
+def test_a_backend_serializes_alike_in_every_process():
+    """The signature hashes the serialized text as written, so every rank must write the same text for one tokenizer,
+    special-token maps included, or each rank would name another cache."""
+    digests = {
+        subprocess.run(
+            [sys.executable, "-c", _SERIALIZED_TEMPLATE_PROBE], capture_output=True, text=True, check=True
+        ).stdout
+        for _ in range(4)
+    }
+    assert len(digests) == 1, digests
 
 
 def test_tokenizer_content_sig_still_separates_different_vocabs():
