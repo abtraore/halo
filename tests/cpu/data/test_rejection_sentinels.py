@@ -9,7 +9,11 @@ from datasets import Dataset, DatasetDict
 
 import halo.data.pipeline.coordinated_map as coordination
 from halo.configs.grpo_online import OnlineGRPOScriptArguments
-from halo.data.pipeline.coordinated_map import coordinated_drop_rejected_rows, coordinated_map_and_filter
+from halo.data.pipeline.coordinated_map import (
+    coordinated_drop_rejected_rows,
+    coordinated_filter,
+    coordinated_map_and_filter,
+)
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
 from halo.data.pipeline.rejected_rows import (
     blank_conversation,
@@ -168,19 +172,40 @@ def test_valid_token_row_mask_matches_the_row_predicate(with_mask):
 @pytest.mark.parametrize("as_dict", [False, True], ids=["dataset", "dataset-dict"])
 def test_drop_rejected_rows_keeps_the_row_predicate_rows_and_the_format(as_dict):
     """The Arrow path keeps exactly the rows the per-row filter keeps, in order, across workers and splits, and hands
-    the dataset back in its own format, stamped with the rank-stable key the next coordinated operation names its
-    cache by."""
+    the dataset back in its own format with its column list still unset, stamped with the rank-stable key the next
+    coordinated operation names its cache by."""
     rows = [{**row, "position": i} for i, row in enumerate(_TOKEN_ROWS * 300)]
-    dataset = Dataset.from_list(rows).with_format("numpy", columns=["position"], output_all_columns=True)
+    dataset = Dataset.from_list(rows)
     source = DatasetDict({"train": dataset, "test": dataset.select(range(0, 80, 2))}) if as_dict else dataset
 
     result = coordinated_drop_rejected_rows(source, desc="drop rejected rows", num_proc=2)
 
     for name in ("train", "test") if as_dict else (None,):
         kept, expected = (result[name], source[name]) if name else (result, source)
-        assert kept.format == expected.format
+        assert (kept.format, kept._format_columns) == (expected.format, expected._format_columns)
         assert getattr(kept, CACHE_KEY_ATTR, None)
-        assert kept.with_format(None).to_list() == [row for row in expected.with_format(None) if is_valid_example(row)]
+        assert kept.to_list() == [row for row in expected if is_valid_example(row)]
+
+
+def test_rows_formatted_as_arrays_keep_the_per_row_predicates_verdict():
+    """A numpy-formatted row hands the predicate arrays, which it judges apart from lists (it keeps an empty array),
+    so such a dataset keeps the rows the per-row filter keeps."""
+    dataset = Dataset.from_list([{**row, "position": i} for i, row in enumerate(_TOKEN_ROWS * 10)]).with_format(
+        "numpy"
+    )
+
+    expected = coordinated_filter(dataset, is_valid_example, desc="per row", num_proc=1)
+    kept = coordinated_drop_rejected_rows(dataset, desc="drop rejected rows", num_proc=1)
+
+    assert [row["position"] for row in kept.with_format(None)] == [
+        row["position"] for row in expected.with_format(None)
+    ]
+
+
+def test_valid_token_row_mask_reads_unsigned_masks_past_the_signed_range():
+    ids = pa.array([[1], [2]], pa.list_(pa.uint64()))
+    mask = pa.array([[2**63], [0]], pa.list_(pa.uint64()))
+    assert valid_token_row_mask(ids, mask).tolist() == [True, False]
 
 
 def test_token_id_columns_never_reach_the_per_row_predicate(monkeypatch):

@@ -72,7 +72,7 @@ def _holds_nonzero(lists: pa.Array) -> np.ndarray:
     offsets = lists.offsets.to_numpy()
     start = offsets[0]
     values = lists.values.slice(start, offsets[-1] - start)
-    nonzero = pc.fill_null(pc.not_equal(values, 0), False).to_numpy(zero_copy_only=False)
+    nonzero = pc.fill_null(pc.not_equal(values, pa.scalar(0, values.type)), False).to_numpy(zero_copy_only=False)
     counts = np.concatenate(([0], np.cumsum(nonzero)))
     held = counts[offsets[1:] - start] > counts[offsets[:-1] - start]
     return held | lists.is_null().to_numpy(zero_copy_only=False)

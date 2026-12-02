@@ -291,7 +291,12 @@ def _is_integer_list(field_type: pa.DataType) -> bool:
     )
 
 
-def _token_mask_columns_of(schema: pa.Schema, filter_field: str) -> tuple[str, ...] | None:
+def _token_mask_columns_of(split: Dataset, filter_field: str) -> tuple[str, ...] | None:
+    """The columns :func:`valid_token_row_mask` reads in ``split``, or None where the per-row predicate must judge it:
+    a column that is not token ids, or rows it would see as arrays or through a transform rather than Python lists."""
+    schema = split.features.arrow_schema
+    if split.format["type"] not in (None, "python"):
+        return None
     if filter_field not in schema.names or not _is_integer_list(schema.field(filter_field).type):
         return None
     if "attention_mask" not in schema.names:
@@ -299,18 +304,15 @@ def _token_mask_columns_of(schema: pa.Schema, filter_field: str) -> tuple[str, .
     return (filter_field, "attention_mask") if _is_integer_list(schema.field("attention_mask").type) else None
 
 
-def _with_format_of(
-    dataset: Dataset | DatasetDict, source: Dataset | DatasetDict, added_columns: list[str] | None = None
-) -> Dataset | DatasetDict:
-    """``dataset`` in the format ``source`` has, split by split, its format columns joined by ``added_columns``."""
+def _with_format_of(dataset: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    """``dataset`` in the format ``source`` has, split by split. The column list is read unexpanded, as an unset list
+    formats the columns later operations add and an explicit one does not."""
     if isinstance(dataset, DatasetDict):
-        return DatasetDict(
-            {name: _with_format_of(split, source[name], added_columns) for name, split in dataset.items()}
-        )
+        return DatasetDict({name: _with_format_of(split, source[name]) for name, split in dataset.items()})
     fmt = source.format
     return dataset.with_format(
         fmt["type"],
-        columns=fmt["columns"] + (added_columns or []),
+        columns=source._format_columns,
         output_all_columns=fmt["output_all_columns"],
         **fmt["format_kwargs"],
     )
@@ -326,7 +328,7 @@ def coordinated_drop_rejected_rows(
     token-id lists at ``filter_field``, the check runs batch-wise on the Arrow buffers (:func:`valid_token_row_mask`):
     turning each row's lists into Python objects is otherwise nearly the filter's whole cost."""
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
-    found = {_token_mask_columns_of(split.features.arrow_schema, filter_field) for split in splits}
+    found = {_token_mask_columns_of(split, filter_field) for split in splits}
     if len(found) != 1 or None in found:
         predicate = functools.partial(is_valid_example, filter_field=filter_field)
         return coordinated_filter(dataset, predicate, desc=desc, num_proc=num_proc)
@@ -546,5 +548,11 @@ def coordinated_pack(
         pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
+    source_format = documents.format
     added = [name for name in packed.column_names if name not in documents.column_names]
-    return _with_format_of(packed, documents, added)
+    return packed.with_format(
+        source_format["type"],
+        columns=source_format["columns"] + added,
+        output_all_columns=source_format["output_all_columns"],
+        **source_format["format_kwargs"],
+    )

@@ -321,6 +321,27 @@ def test_text_batch_processor_rejects_every_row_of_a_batch_without_the_text_fiel
     assert process({"text": ["a b", "c"]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
 
 
+def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
+    """A model class overriding ``_encode_plus`` may treat a single text apart from a batch (CodeLlama splits
+    ``<FILL_ME>`` out of a single string only), so the text map calls it once per document."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+
+    class _SingleTextHook(type(tokenizer)):
+        def _encode_plus(self, text, *args, **kwargs):
+            encoded = super()._encode_plus(text, *args, **kwargs)
+            if isinstance(text, str):
+                encoded["input_ids"] = encoded["input_ids"][::-1]
+            return encoded
+
+    tokenizer.__class__ = _SingleTextHook
+    texts = ["a b c", "d e f g"]
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+
+    per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+    assert out["input_ids"] == per_document
+    assert tokenizer(texts, add_special_tokens=False)["input_ids"] != per_document  # the hook tells them apart
+
+
 def test_the_text_batch_processor_cache_key_sees_every_captured_value(caplog, monkeypatch):
     """A captured value the key cannot fingerprint would leave stale rows after it changed, and warns."""
     monkeypatch.setattr(map_cache_key, "_unfingerprintable_warned", set())  # warned once per process otherwise

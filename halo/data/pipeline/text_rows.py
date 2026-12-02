@@ -152,6 +152,13 @@ def build_chat_row_processor(
     return process_row
 
 
+def _encodes_a_batch_alike(tokenizer: PreTrainedTokenizer) -> bool:
+    """Whether the tokenizer encodes a batch through its library's own step: a model class overriding ``_encode_plus``
+    may treat one text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string only)."""
+    owner = next((cls for cls in tokenizer.__class__.__mro__ if "_encode_plus" in vars(cls)), None)
+    return owner is not None and owner.__module__.startswith("transformers.tokenization_")
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -159,12 +166,14 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
 ) -> Callable[[dict[str, list]], dict[str, list]]:
-    """Batched map (``batched=True``) for raw-text (pretraining) documents, one tokenizer call per batch: a trailing EOS
-    per document so packing keeps boundaries, the typed rejection row for empty text. ``truncate=False`` when packing
-    leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
+    """Batched map (``batched=True``) for raw-text (pretraining) documents: a trailing EOS per document so packing keeps
+    boundaries, the typed rejection row for empty text. One tokenizer call per batch where it encodes a batch as it
+    encodes each text, else one per document. ``truncate=False`` when packing leaves the overflow to the strategy
+    (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
+    encodes_batches = _encodes_a_batch_alike(tokenizer)
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         texts = batch[text_field] if text_field in batch else [None] * len(next(iter(batch.values())))
@@ -172,7 +181,10 @@ def build_text_batch_processor(
         rejected = build_rejection_row()
         input_ids, attention_mask = [rejected["input_ids"]] * len(texts), [rejected["attention_mask"]] * len(texts)
         if kept:
-            encoded = tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
+            if encodes_batches:
+                encoded = tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
+            else:
+                encoded = [tokenizer(texts[i], add_special_tokens=False, truncation=False)["input_ids"] for i in kept]
             for i, ids in zip(kept, encoded, strict=True):
                 input_ids[i] = ids[:cap] + eos
                 attention_mask[i] = [1] * len(input_ids[i])

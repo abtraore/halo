@@ -276,10 +276,13 @@ A map's callable is shipped once per map, not per worker task (`_ShippedOnceCall
 rows and 50 s as packed text.
 
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
-`halo/data/pipeline/text_rows.py`), with the ids one call per document gives. The filter dropping rejected rows
-(`coordinated_drop_rejected_rows`) checks a token-id column on its Arrow buffers, a batch at a time
-(`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps; a column of another type, such as an RL
-prompt, takes `is_valid_example` row by row, which costs about seven times as much on token ids. On 100,000 FineWeb
+`halo/data/pipeline/text_rows.py`), with the ids one call per document gives. A tokenizer whose model class overrides
+`_encode_plus` can encode one text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only),
+so it is called once per document. The filter dropping rejected rows (`coordinated_drop_rejected_rows`) checks a
+token-id column on its Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows
+`is_valid_example` keeps. A column of another type, such as an RL prompt, and rows formatted as arrays (numpy, torch,
+pandas or a transform), which the predicate judges apart from lists, take `is_valid_example` row by row; on token ids
+that costs about seven times as much. On 100,000 FineWeb
 rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 9.4 s and filter it in 0.4 s.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
