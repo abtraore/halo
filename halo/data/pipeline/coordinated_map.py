@@ -42,7 +42,7 @@ from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_global_main_process, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +314,11 @@ def coordinated_drop_rejected_rows(
     splits = dataset.values() if isinstance(dataset, DatasetDict) else [dataset]
     found = {find_token_mask_columns(split, filter_field) for split in splits}
     if len(found) != 1 or None in found:
+        if is_global_main_process():
+            logger.info(
+                f"Dropping rejected rows row by row: {filter_field!r} is not a token-id column read as Python lists in "
+                f"every split."
+            )
         predicate = functools.partial(is_valid_example, filter_field=filter_field)
         return coordinated_filter(dataset, predicate, desc=desc, num_proc=num_proc)
     filtered = coordinated_filter(

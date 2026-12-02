@@ -13,6 +13,7 @@ from collections.abc import Callable
 from typing import Any
 
 from datasets import Dataset, DatasetDict
+from tokenizers import Tokenizer
 from transformers import ProcessorMixin
 
 from halo.log import warn_once
@@ -93,7 +94,7 @@ def _without_call_state(text: str) -> str | None:
             blanked.append(f"{text[position : colon + 1]}{'null' if key in pending else text[colon + 1 : end]},")
             pending.discard(key)
             position = end + 1
-    except (json.JSONDecodeError, IndexError):
+    except (json.JSONDecodeError, IndexError, TypeError):
         return None
     return "".join(blanked) + text[position:]
 
@@ -106,8 +107,13 @@ def _tokenizer_content_sig(val: Any) -> str | None:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
             text = backend.to_str()
-            canonical = _without_call_state(text)
-            if canonical is None:
+            if isinstance(backend, Tokenizer):
+                # The library's serializer writes the per-call keys first whatever their state.
+                canonical = _without_call_state(text)
+                if canonical is None:
+                    raise ValueError("its serialized state no longer opens with the per-call keys")
+            else:
+                # Another backend may write them only once a call sets them, so its whole state is parsed.
                 state = json.loads(text)
                 for key in _MUTABLE_BACKEND_STATE_KEYS:
                     state.pop(key, None)
@@ -148,7 +154,14 @@ def _leaf_tokenizer_identity(val: Any) -> str | None:
         length = None
     specials = ":".join(
         str(getattr(val, attr, None))
-        for attr in ("bos_token_id", "eos_token_id", "pad_token_id", "padding_side", "truncation_side")
+        for attr in (
+            "bos_token_id",
+            "eos_token_id",
+            "pad_token_id",
+            "padding_side",
+            "truncation_side",
+            "split_special_tokens",
+        )
     )
     source = _tokenizer_content_sig(val) or name_or_path
     return f"{type(val).__name__}:{source}:{vocab_size}:{length}:{_template_sig(getattr(val, 'chat_template', None))}:{specials}"

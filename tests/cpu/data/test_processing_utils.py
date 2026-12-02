@@ -9,7 +9,7 @@ import pytest
 from datasets import Dataset
 
 from halo.data.conversation import resolve_json_value
-from halo.data.pipeline import map_cache_key, vlm_rows
+from halo.data.pipeline import map_cache_key, text_rows, vlm_rows
 from halo.data.pipeline.map_cache_key import function_cache_id, kwargs_fingerprint, map_cache_file_name
 from halo.data.pipeline.preferences import (
     prepare_generative_dataset,
@@ -379,6 +379,59 @@ def test_the_backend_path_encodes_as_the_tokenizers_own_call_after_any_earlier_c
         out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)({"text": texts})
         expected = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
         assert out.column("input_ids").to_pylist() == expected
+
+
+def test_a_tokenizer_reading_its_encodings_its_own_way_goes_through_its_call():
+    """The backend path reads the encodings itself, so a class overriding how the call reads them keeps its call."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+
+    class _Remapped(type(tokenizer)):
+        def _convert_encoding(self, encoding, **kwargs):
+            converted, encodings = super()._convert_encoding(encoding, **kwargs)
+            converted["input_ids"] = [[token + 1000 for token in ids] for ids in converted["input_ids"]]
+            return converted, encodings
+
+    tokenizer.__class__ = _Remapped
+    texts = ["a b c", "d e"]
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    assert out.column("input_ids").to_pylist() == tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+
+def test_an_encode_step_set_on_the_instance_is_honoured():
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    library_step = tokenizer._encode_plus
+
+    def reversed_for_one_text(text, *args, **kwargs):
+        encoded = library_step(text, *args, **kwargs)
+        if isinstance(text, str):
+            encoded["input_ids"] = encoded["input_ids"][::-1]
+        return encoded
+
+    tokenizer._encode_plus = reversed_for_one_text
+    texts = ["a b c", "d e f g"]
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+    assert out.column("input_ids").to_pylist() == per_document
+
+
+def test_the_text_map_takes_the_backend_path_for_a_library_fast_tokenizer_and_says_so(caplog):
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    with caplog.at_level("INFO", logger="halo.data.pipeline.text_rows"):
+        build_text_batch_processor(tokenizer, max_length=8)
+    assert text_rows._batch_encoding(tokenizer) == "backend"
+    assert "encodes each batch by backend" in caplog.text
+
+
+def test_a_backend_that_drifts_from_the_call_is_left_with_a_warning(monkeypatch, caplog):
+    """Should the call ever ready its backend otherwise, the probes catch it before any id is written."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    library_path = text_rows._encode_in_backend
+    monkeypatch.setattr(
+        text_rows, "_encode_in_backend", lambda tok, texts: [ids[::-1] for ids in library_path(tok, texts)]
+    )
+    with caplog.at_level("WARNING", logger="halo.data.pipeline.text_rows"):
+        assert text_rows._batch_encoding(tokenizer) == "call"
+    assert "encodes the equivalence probes apart from its own call" in caplog.text
 
 
 def test_a_tokenizer_overriding_its_call_is_called_once_per_document():

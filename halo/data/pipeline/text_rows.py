@@ -1,6 +1,7 @@
 """Text row processors: the chat render and tokenization a coordinated map runs over a text corpus, per row or batch."""
 
 import functools
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -23,7 +24,11 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.tokenizer_backend import equivalence_probes
 from halo.models.introspection.context_window import is_bounded_length
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 _TEXT_RENDER_KNOBS = (
     "conversation_field",
@@ -156,14 +161,13 @@ def build_chat_row_processor(
     return process_row
 
 
-def _encodes_a_batch_alike(tokenizer: PreTrainedTokenizer) -> bool:
-    """Whether every step a call takes to encode a batch is the library's own: a model class overriding one may treat
-    one text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string only)."""
-    for step in ("__call__", "_encode_plus"):
-        owner = next((cls for cls in tokenizer.__class__.__mro__ if step in vars(cls)), None)
-        if owner is not None and not owner.__module__.startswith("transformers.tokenization_"):
-            return False
-    return True
+def _is_library_step(tokenizer: PreTrainedTokenizer, step: str) -> bool:
+    """Whether ``step`` of a tokenizer's call is transformers' own: not set on the instance, nor overridden by a model
+    class or remote code."""
+    if step in vars(tokenizer):
+        return False
+    owner = next((cls for cls in tokenizer.__class__.__mro__ if step in vars(cls)), None)
+    return owner is None or owner.__module__.startswith("transformers.tokenization_")
 
 
 def text_row_costs(dataset: Dataset, text_field: str) -> np.ndarray:
@@ -194,6 +198,28 @@ def _encode_in_backend(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> 
     return [encoding.ids for encoding in backend.encode_batch(texts, add_special_tokens=False)]
 
 
+def _batch_encoding(tokenizer: PreTrainedTokenizer) -> str:
+    """How the text map encodes a batch: ``document``, one call per text, where a step of the tokenizer's call is not
+    the library's own and may treat a text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string
+    only); ``backend``, straight through a library fast tokenizer's Rust backend, once it gives the call's ids on the
+    equivalence probes; else ``call``, one call per batch."""
+    if not all(_is_library_step(tokenizer, step) for step in ("__call__", "_encode_plus")):
+        return "document"
+    # type(), not isinstance(): a backend proxy such as gigatoken's reports the wrapped class.
+    if not issubclass(type(tokenizer), PreTrainedTokenizerFast) or not all(
+        _is_library_step(tokenizer, step) for step in ("set_truncation_and_padding", "_convert_encoding")
+    ):
+        return "call"
+    probes = equivalence_probes(tokenizer)
+    if _encode_in_backend(tokenizer, probes) != _encode(tokenizer, probes):
+        logger.warning(
+            f"The Rust backend of {tokenizer.name_or_path} encodes the equivalence probes apart from its own call, so "
+            f"the text map encodes through the call: the backend path no longer readies the backend as the call does."
+        )
+        return "call"
+    return "backend"
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -201,27 +227,27 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
 ) -> Callable[[dict[str, list]], pa.Table]:
-    """Batched map (``batched=True``) for raw-text (pretraining) documents: one row per document with text, a trailing
-    EOS so packing keeps boundaries; an empty or non-text document writes no row. One tokenizer call per batch where it
-    encodes a batch as it encodes each text, straight through the Rust backend for a library fast tokenizer, else one
-    call per document. Each batch returns as an Arrow table at the widths
-    datasets' writer gives these columns (int32 ids, an int8 mask), the all-ones mask built from the row lengths rather
-    than by the tokenizer and then as Python lists. ``truncate=False`` when packing leaves the overflow to the strategy
-    (``bfd_split`` keeps it, ``bfd`` drops it)."""
+    """Batched map (``batched=True``) of raw-text (pretraining) documents to token rows: one row per document holding
+    text, ending in an EOS so packing keeps boundaries. A batch is encoded as :func:`_batch_encoding` picks and returns
+    as an Arrow table at the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from
+    the row lengths). ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it,
+    ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
-    encodes_batches = _encodes_a_batch_alike(tokenizer)
-    # type(), not isinstance(): a backend proxy such as gigatoken's reports the wrapped class.
-    in_backend = encodes_batches and issubclass(type(tokenizer), PreTrainedTokenizerFast)
+    encoding = _batch_encoding(tokenizer)
+    if is_global_main_process():
+        logger.info(f"The text map encodes each batch by {encoding} ({type(tokenizer).__name__}).")
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         column = batch.get(text_field)
         texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
-        if in_backend:
-            encoded = _encode_in_backend(tokenizer, texts) if texts else []
-        elif encodes_batches:
-            encoded = _encode(tokenizer, texts) if texts else []
+        if not texts:
+            encoded = []
+        elif encoding == "backend":
+            encoded = _encode_in_backend(tokenizer, texts)
+        elif encoding == "call":
+            encoded = _encode(tokenizer, texts)
         else:
             encoded = [_encode(tokenizer, text) for text in texts]
         # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.

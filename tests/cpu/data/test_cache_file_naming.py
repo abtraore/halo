@@ -379,6 +379,46 @@ def test_a_backend_serializes_alike_in_every_process():
     assert len(digests) == 1, digests
 
 
+def test_split_special_tokens_enters_the_tokenizer_identity():
+    """It decides whether a special token's text encodes to its id or to pieces, and the serialized backend does not
+    record it."""
+    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    before = kwargs_fingerprint({"tokenizer": tokenizer})
+    tokenizer.split_special_tokens = not tokenizer.split_special_tokens
+    assert kwargs_fingerprint({"tokenizer": tokenizer}) != before
+
+
+def test_a_library_backend_whose_text_opens_otherwise_is_unreadable_not_rehashed(monkeypatch, caplog):
+    """A second recipe would key one tokenizer two ways; an unexpected opening takes the warned path instead."""
+    monkeypatch.setattr(map_cache_key, "_without_call_state", lambda text: None)
+    monkeypatch.setattr(map_cache_key, "_content_sig_failed_warned", set())
+    with caplog.at_level("WARNING", logger="halo.data.pipeline.map_cache_key"):
+        assert _tokenizer_content_sig(load_cached_tokenizer(QWEN3_0_6B)) is None
+    assert "no longer opens with the per-call keys" in caplog.text
+
+
+def test_a_backend_of_another_kind_keys_one_hash_whatever_its_call_state():
+    """A backend that writes the per-call keys only once a call set them would flip between the text and the parsed
+    hash, and split the ranks that called it from those that did not."""
+
+    class _Backend:
+        def __init__(self):
+            self.called = False
+
+        def to_str(self):
+            state = '"padding":{"length":4},"truncation":{"max_length":4},' if self.called else ""
+            return "{" + state + '"version":"1.0","model":{"vocab":{"a":0}}}'
+
+    class _Fast:
+        def __init__(self, backend):
+            self.backend_tokenizer = backend
+
+    backend = _Backend()
+    fresh = _tokenizer_content_sig(_Fast(backend))
+    backend.called = True
+    assert _tokenizer_content_sig(_Fast(backend)) == fresh
+
+
 def test_tokenizer_content_sig_still_separates_different_vocabs():
     """Two backends differing only in vocab still key different caches, or dropping the state trades a race for a
     cross-model collision."""
