@@ -4,6 +4,8 @@ import functools
 from collections.abc import Callable
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
@@ -159,35 +161,43 @@ def _encodes_a_batch_alike(tokenizer: PreTrainedTokenizer) -> bool:
     return owner is not None and owner.__module__.startswith("transformers.tokenization_")
 
 
+def _encode(tokenizer: PreTrainedTokenizer, text: str | list[str]) -> list:
+    """The ids of ``text``, a document or a batch of them, with no special tokens, truncation or attention mask."""
+    return tokenizer(text, add_special_tokens=False, truncation=False, return_attention_mask=False)["input_ids"]
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, list]], dict[str, list]]:
-    """Batched map (``batched=True``) for raw-text (pretraining) documents: a trailing EOS per document so packing keeps
-    boundaries, the typed rejection row for empty text. One tokenizer call per batch where it encodes a batch as it
-    encodes each text, else one per document. ``truncate=False`` when packing leaves the overflow to the strategy
+) -> Callable[[dict[str, list]], pa.Table]:
+    """Batched map (``batched=True``) for raw-text (pretraining) documents: one row per document with text, a trailing
+    EOS so packing keeps boundaries; an empty or non-text document writes no row. One tokenizer call per batch where it
+    encodes a batch as it encodes each text, else one per document. Each batch returns as an Arrow table at the widths
+    datasets' writer gives these columns (int32 ids, an int8 mask), the all-ones mask built from the row lengths rather
+    than by the tokenizer and then as Python lists. ``truncate=False`` when packing leaves the overflow to the strategy
     (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
     encodes_batches = _encodes_a_batch_alike(tokenizer)
 
-    def process_batch(batch: dict[str, list]) -> dict[str, list]:
-        texts = batch[text_field] if text_field in batch else [None] * len(next(iter(batch.values())))
-        kept = [i for i, text in enumerate(texts) if isinstance(text, str) and text]
-        rejected = build_rejection_row()
-        input_ids, attention_mask = [rejected["input_ids"]] * len(texts), [rejected["attention_mask"]] * len(texts)
-        if kept:
-            if encodes_batches:
-                encoded = tokenizer([texts[i] for i in kept], add_special_tokens=False, truncation=False)["input_ids"]
-            else:
-                encoded = [tokenizer(texts[i], add_special_tokens=False, truncation=False)["input_ids"] for i in kept]
-            for i, ids in zip(kept, encoded, strict=True):
-                input_ids[i] = ids[:cap] + eos
-                attention_mask[i] = [1] * len(input_ids[i])
-        return {"input_ids": input_ids, "attention_mask": attention_mask}
+    def process_batch(batch: dict[str, list]) -> pa.Table:
+        texts = [text for text in batch.get(text_field) or [] if isinstance(text, str) and text]
+        if encodes_batches:
+            encoded = _encode(tokenizer, texts) if texts else []
+        else:
+            encoded = [_encode(tokenizer, text) for text in texts]
+        input_ids = [ids[:cap] + eos for ids in encoded]
+        offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
+        np.cumsum([len(ids) for ids in input_ids], out=offsets[1:])
+        return pa.table(
+            {
+                "input_ids": pa.array(input_ids, type=pa.list_(pa.int32())),
+                "attention_mask": pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.ones(offsets[-1], np.int8))),
+            }
+        )
 
     return process_batch

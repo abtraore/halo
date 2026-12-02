@@ -276,6 +276,19 @@ def test_tokenize_dataset_text_mode_survives_all_rejected_writer_batch():
         assert row["input_ids"] and all(row["attention_mask"])
 
 
+def test_tokenize_dataset_text_mode_keeps_its_schema_when_a_worker_maps_no_document():
+    """The text map writes no row for an empty document, so the first worker, given only empty ones, writes none; the
+    bake holds the other worker's rows at the widths datasets' writer picks for them."""
+    dataset = Dataset.from_dict({"text": [""] * _HALF + ["a few real words here"] * _HALF})
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=2)
+
+    tokenized = tokenize_dataset(dataset, _WordTokenizer(), config)
+
+    assert len(tokenized) == _HALF
+    assert tokenized.data.schema.types == [pa.list_(pa.int32()), pa.list_(pa.int8())]
+    assert tokenized[0]["input_ids"] == [2, 3, 4, 5, 6, _WordTokenizer.eos_token_id]
+
+
 def test_tokenize_dataset_all_rejected_still_fails_loud():
     """A split whose every row is rejected raises and does not train on nothing."""
     dataset = Dataset.from_dict({"text": ["", "", ""]})

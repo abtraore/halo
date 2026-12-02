@@ -112,15 +112,18 @@ def _drop_rejected_rows(
     config: PreprocessingConfig,
     split_name: str,
     *,
+    original_len: int,
     stage: str,
     cause: str,
     context: str,
+    rejection_rows: bool = True,
 ) -> Dataset:
-    """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
-    original_len = len(tokenized)
-    tokenized = coordinated_drop_rejected_rows(
-        tokenized, desc=f"filtering {split_name}", num_proc=resolve_map_num_proc(config.num_proc)
-    )
+    """Drops the rejection rows of ``original_len`` source rows, where the map wrote them, and refuses a split that lost
+    every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
+    if rejection_rows:
+        tokenized = coordinated_drop_rejected_rows(
+            tokenized, desc=f"filtering {split_name}", num_proc=resolve_map_num_proc(config.num_proc)
+        )
     filtered_len = len(tokenized)
 
     if original_len > 0 and filtered_len == 0:
@@ -249,6 +252,9 @@ def tokenize_dataset(
         tokenized,
         config,
         split_name,
+        original_len=len(dataset),
+        # The text map writes no row for a rejected document, so it leaves nothing to filter.
+        rejection_rows=config.mode != "text",
         stage="tokenization",
         cause=(
             "a wrong field name (check conversation_field / text_field) or an "
@@ -441,6 +447,7 @@ def tokenize_vlm_dataset(
         tokenized,
         config,
         split_name,
+        original_len=len(dataset),
         stage="VLM tokenization",
         cause=(
             "a wrong field name (check conversation_field), a processor that cannot render the "

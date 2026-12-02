@@ -276,14 +276,17 @@ A map's callable is shipped once per map, not per worker task (`_ShippedOnceCall
 rows and 50 s as packed text.
 
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
-`halo/data/pipeline/text_rows.py`), with the ids one call per document gives. A tokenizer whose model class overrides
-`_encode_plus` can encode one text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only),
-so it is called once per document. The filter dropping rejected rows (`coordinated_drop_rejected_rows`) checks a
-token-id column on its Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows
-`is_valid_example` keeps. A column of another type, such as an RL prompt, and rows formatted as arrays (numpy, torch,
-pandas or a transform), which the predicate judges apart from lists, take `is_valid_example` row by row; on token ids
-that costs about seven times as much. On 100,000 FineWeb
-rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 9.4 s and filter it in 0.4 s.
+`halo/data/pipeline/text_rows.py`), with the ids one call per document gives, and writes no row for an empty document,
+so a text bake runs no filter after its map. Each batch returns as an Arrow table, its all-ones attention mask built
+from the row lengths rather than by the tokenizer. A tokenizer whose model class overrides `_encode_plus` can encode one
+text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only), so it is called once per
+document. On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 8.6 s.
+
+The filter dropping rejected rows in the other bakes (`coordinated_drop_rejected_rows`) checks a token-id column on its
+Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps. A column of
+another type, such as an RL prompt, and rows formatted as arrays (numpy, torch, pandas or a transform), which the
+predicate judges apart from lists, take `is_valid_example` row by row; on token ids that costs about seven times as
+much.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
 packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no

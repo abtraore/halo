@@ -3,6 +3,7 @@ import functools
 import json
 from types import SimpleNamespace
 
+import pyarrow as pa
 import pytest
 from datasets import Dataset
 
@@ -297,8 +298,8 @@ _TEXT_WORDS = ("a", "b", "c", "d", "e", "f", "g")
     ("append_eos", "truncate"), [(True, True), (True, False), (False, True)], ids=["eos-capped", "eos-uncut", "no-eos"]
 )
 def test_text_batch_processor_matches_one_call_per_document(append_eos, truncate):
-    """Each document's ids are its own tokenizer call's, capped at max_length with the EOS slot reserved, and an empty
-    or non-text document becomes the typed rejection row, in place."""
+    """Each document's ids are its own tokenizer call's, capped at max_length with the EOS slot reserved, in document
+    order; an empty or non-text document writes no row."""
     tokenizer = word_level_tokenizer(_TEXT_WORDS)
     texts = ["a b c d e f g", "", None, "b a", "g " * 9, "c d e f"]
     process = build_text_batch_processor(tokenizer, max_length=4, append_eos=append_eos, truncate=truncate)
@@ -307,18 +308,19 @@ def test_text_batch_processor_matches_one_call_per_document(append_eos, truncate
 
     eos = [tokenizer.eos_token_id] if append_eos else []
     expected = {"input_ids": [], "attention_mask": []}
-    for text in texts:
-        ids = tokenizer(text, add_special_tokens=False)["input_ids"] if text else []
-        ids = (ids[: 4 - len(eos)] if truncate else ids) + eos if text else [0]
+    for text in filter(None, texts):
+        ids = tokenizer(text, add_special_tokens=False)["input_ids"]
+        ids = (ids[: 4 - len(eos)] if truncate else ids) + eos
         expected["input_ids"].append(ids)
-        expected["attention_mask"].append([1] * len(ids) if text else [0])
-    assert out == expected
+        expected["attention_mask"].append([1] * len(ids))
+    assert out.to_pydict() == expected
+    assert out.schema.types == [pa.list_(pa.int32()), pa.list_(pa.int8())]
 
 
-def test_text_batch_processor_rejects_every_row_of_a_batch_without_the_text_field():
-    """A missing ``text_field`` rejects each row, so the bake's empty-split refusal names the field."""
+def test_text_batch_processor_writes_no_row_for_a_batch_without_the_text_field():
+    """A missing ``text_field`` leaves every row out, so the bake's empty-split refusal names the field."""
     process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, text_field="body")
-    assert process({"text": ["a b", "c"]}) == {"input_ids": [[0], [0]], "attention_mask": [[0], [0]]}
+    assert process({"text": ["a b", "c"]}).to_pydict() == {"input_ids": [], "attention_mask": []}
 
 
 def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
@@ -338,7 +340,7 @@ def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
     out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
 
     per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
-    assert out["input_ids"] == per_document
+    assert out.column("input_ids").to_pylist() == per_document
     assert tokenizer(texts, add_special_tokens=False)["input_ids"] != per_document  # the hook tells them apart
 
 
