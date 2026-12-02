@@ -15,7 +15,8 @@ _WORKERS = 4
 
 def _lengths(batch):
     """Row-separable: each text's length and words, read off the ``text`` column alone."""
-    texts = batch.get("text") or []
+    texts = batch.get("text")
+    texts = [] if texts is None else texts
     return {"length": [len(text) for text in texts], "words": [text.split() for text in texts]}
 
 
@@ -40,7 +41,7 @@ def _costs(dataset: Dataset) -> np.ndarray:
 
 def test_balanced_runs_cover_the_rows_in_order_and_even_out_any_worker_count():
     costs = np.array([50.0] * 100 + [1.0] * 9900)
-    runs = _balanced_runs(costs, run_rows=100).to_dict()
+    runs = _balanced_runs(costs, run_rows=100, max_rows=1000).to_dict()
     starts, stops = np.array(runs["start"]), np.array(runs["stop"])
 
     assert starts[0] == 0 and stops[-1] == len(costs) and (starts[1:] == stops[:-1]).all()
@@ -53,6 +54,14 @@ def test_balanced_runs_cover_the_rows_in_order_and_even_out_any_worker_count():
         assert max(shares) <= costs.sum() / workers + run_costs.max()
         equal_rows = [chunk.sum() for chunk in np.array_split(costs, workers)]
         assert max(shares) < max(equal_rows)  # the heavy rows no longer land on one worker
+
+
+def test_balanced_runs_are_never_empty_or_longer_than_the_cap():
+    """One row heavier than a run's share would cut empty runs, and a stretch of near-empty rows one huge call."""
+    costs = np.array([1e6] + [1.0] * 5000)
+    runs = _balanced_runs(costs, run_rows=64, max_rows=500).to_dict()
+    lengths = np.array(runs["stop"]) - np.array(runs["start"])
+    assert lengths.min() >= 1 and lengths.max() <= 500 and lengths.sum() == len(costs)
 
 
 @pytest.mark.parametrize("map_fn", [_lengths, _lengths_table], ids=["dict-batches", "arrow-tables"])
@@ -91,6 +100,43 @@ def test_a_balanced_map_never_completes_a_plain_maps_shards(monkeypatch, tmp_pat
     assert balanced.to_dict()["id"] == list(range(rows))
 
 
+@pytest.mark.parametrize(
+    "formatting",
+    [
+        {"type": "numpy"},
+        {"type": None, "columns": ["id"]},
+        {"type": "numpy", "columns": ["text"], "output_all_columns": True},
+    ],
+    ids=["numpy", "listing-other-columns", "numpy-listing-text"],
+)
+def test_balanced_map_reads_and_returns_the_format_a_plain_map_does(monkeypatch, tmp_path, formatting):
+    """A map formats every column it hands over, whatever the format lists, and gives its output the source's format."""
+    dataset = _skewed_texts(300).with_format(**formatting)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "plain"))
+    plain = coordinated_map(
+        dataset, _lengths, desc="fmt", num_proc=1, batched=True, remove_columns=dataset.column_names
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "balanced"))
+
+    balanced = coordinated_balanced_map(dataset, _lengths, _costs(dataset), ["text"], desc="fmt", num_proc=_WORKERS)
+
+    assert (balanced.format, balanced._format_columns) == (plain.format, plain._format_columns)
+    assert balanced.with_format(None).to_dict() == plain.with_format(None).to_dict()
+
+
+def test_the_columns_a_balanced_map_reads_enter_its_cache_name(monkeypatch, tmp_path):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    dataset = _skewed_texts(100)
+    stamps = {
+        getattr(
+            coordinated_balanced_map(dataset, _lengths, _costs(dataset), columns, desc="cols", num_proc=2),
+            CACHE_KEY_ATTR,
+        )
+        for columns in (["text"], ["text", "id"])
+    }
+    assert len(stamps) == 2
+
+
 def test_two_sources_of_one_shape_never_share_a_cache_entry(monkeypatch, tmp_path):
     """The runs dataset holds only row ranges, so the name must come from the source, or the second map would read
     the first one's rows back."""
@@ -124,7 +170,11 @@ def test_a_cache_resumed_at_another_worker_count_holds_every_row_once(monkeypatc
     assert resumed.to_dict()["id"] == list(range(rows))
 
 
-@pytest.mark.parametrize("costs", [np.ones(9), np.array([1.0] * 9 + [-1.0])], ids=["one-short", "negative"])
+@pytest.mark.parametrize(
+    "costs",
+    [np.ones(9), np.array([1.0] * 9 + [-1.0]), np.array([1.0] * 9 + [np.nan])],
+    ids=["one-short", "negative", "not-a-number"],
+)
 def test_row_costs_that_do_not_fit_the_rows_are_refused(monkeypatch, tmp_path, costs):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
     with pytest.raises(ValueError, match="one non-negative cost per row"):

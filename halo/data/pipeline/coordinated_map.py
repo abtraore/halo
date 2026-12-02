@@ -289,17 +289,16 @@ def coordinated_filter(
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
-def _with_format_of(dataset: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
-    """``dataset`` in the format ``source`` has, split by split. The column list is read unexpanded, as an unset list
-    formats the columns later operations add and an explicit one does not."""
+def _with_transmitted_format(dataset: Dataset | DatasetDict, source: Dataset | DatasetDict) -> Dataset | DatasetDict:
+    """``dataset`` in the format datasets gives an operation's output over ``source`` (its ``transmit_format``), split by
+    split: the source's type, and where it lists columns, those it formatted plus every column the operation added."""
     if isinstance(dataset, DatasetDict):
-        return DatasetDict({name: _with_format_of(split, source[name]) for name, split in dataset.items()})
-    fmt = source.format
+        return DatasetDict({name: _with_transmitted_format(split, source[name]) for name, split in dataset.items()})
+    fmt, columns = source.format, source._format_columns
+    if columns is not None:
+        columns = sorted(set(dataset.column_names) - (set(source.column_names) - set(columns)))
     return dataset.with_format(
-        fmt["type"],
-        columns=source._format_columns,
-        output_all_columns=fmt["output_all_columns"],
-        **fmt["format_kwargs"],
+        fmt["type"], columns=columns, output_all_columns=fmt["output_all_columns"], **fmt["format_kwargs"]
     )
 
 
@@ -325,7 +324,7 @@ def coordinated_drop_rejected_rows(
         batched=True,
         input_columns=list(found.pop()),
     )
-    return _with_format_of(filtered, dataset)
+    return _with_transmitted_format(filtered, dataset)
 
 
 def _run_or_record(work: Callable[[], Any], label: str) -> tuple[Any, BaseException | None]:
@@ -489,14 +488,28 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _balanced_runs(costs: np.ndarray, run_rows: int) -> Dataset:
+def _balanced_runs(costs: np.ndarray, run_rows: int, max_rows: int) -> Dataset:
     """Contiguous ``start``/``stop`` runs of rows of about equal total ``costs``, as many as runs of ``run_rows`` rows
-    would make. datasets hands each worker an equal count of them, so every worker count gets an even share, and the
-    cuts depend on the rows alone: alike on every rank, and on a resume at another worker count."""
+    would make, none empty and none longer than ``max_rows``. datasets hands each worker an equal count of them, so
+    every worker count gets an even share, and the cuts depend on the rows alone: alike on every rank, and on a resume
+    at another worker count."""
     count = max(1, -(-len(costs) // run_rows))
     ends = np.searchsorted(np.cumsum(costs), np.arange(1, count) * costs.sum() / count, side="right")
-    edges = np.concatenate(([0], ends, [len(costs)]))
+    edges = np.unique(np.concatenate(([0, len(costs)], ends)))
+    # A long run of near-empty rows is cut into pieces of at most max_rows; any other run stays whole.
+    cuts = [
+        np.linspace(start, stop, -(-(stop - start) // max_rows) + 1).round().astype(np.int64)[:-1]
+        for start, stop in zip(edges[:-1], edges[1:], strict=True)
+    ]
+    edges = np.concatenate([*cuts, [len(costs)]])
     return Dataset.from_dict({"start": edges[:-1], "stop": edges[1:]})
+
+
+def _formatted_columns(dataset: Dataset, columns: list[str]) -> Dataset:
+    """``columns`` of ``dataset`` in its format type, every one of them formatted, as a batched map formats its input
+    whatever columns the format lists."""
+    fmt = dataset.format
+    return dataset.select_columns(columns).with_format(fmt["type"], **fmt["format_kwargs"])
 
 
 def _map_runs(runs: dict[str, list], rows: Dataset, map_fn: Callable) -> Any:
@@ -515,27 +528,28 @@ def coordinated_balanced_map(
     """COLLECTIVE: a batched :func:`coordinated_map` of ``map_fn`` over ``dataset`` that drops every source column, its
     workers taking runs of rows of about equal total ``row_costs`` where datasets would give each an equal row count, so
     no worker waits on a heavy one. ``map_fn`` sees the ``columns`` it reads, about a default batch of rows per call, and
-    the rows come back in order. For a ``map_fn`` whose rows depend on their own input rows alone, as its batches are cut
-    where the runs fall. Its cache name holds the run size, so it never completes the shards of a plain map."""
+    the rows and their format come back as the plain map gives them. For a ``map_fn`` whose rows depend on their own
+    input rows alone, as its batches are cut where the runs fall. Its cache name holds the run size and ``columns``, so
+    it never completes the shards of a plain map."""
     map_kwargs = {"batched": True, "remove_columns": list(dataset.column_names)}
-    cache_key_extras = {"balanced_run_rows": _BALANCED_RUN_ROWS}
+    cache_key_extras = {"balanced_run_rows": _BALANCED_RUN_ROWS, "columns": list(columns)}
     if not _maps_in_workers(num_proc) or not len(dataset):
         return coordinated_map(
             dataset, map_fn, desc=desc, num_proc=num_proc, cache_key_extras=cache_key_extras, **map_kwargs
         )
     costs = np.asarray(row_costs, dtype=np.float64)
-    if costs.shape != (len(dataset),) or (costs < 0).any():
+    if costs.shape != (len(dataset),) or not np.isfinite(costs).all() or (costs < 0).any():
         raise ValueError(
-            f"row_costs holds {costs.size} values for {len(dataset)} rows, or a negative one: a balanced map needs "
-            f"one non-negative cost per row, or it drops or repeats rows."
+            f"row_costs holds {costs.size} values for {len(dataset)} rows, or one negative or not finite: a balanced "
+            f"map needs one non-negative cost per row, or it drops or repeats rows."
         )
     operation_name = f"map operation ({desc})"
     reject_self_capturing_fn(map_fn, num_proc, operation_name)
     cache_file_name = map_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras=cache_key_extras)
-    runs = _balanced_runs(costs, _BALANCED_RUN_ROWS)
+    runs = _balanced_runs(costs, _BALANCED_RUN_ROWS, _MAP_BATCH_ROWS)
     num_proc = max(1, min(num_proc, len(runs)))  # no idle worker, and no datasets warning about one
     run_map = _ShippedOnceCallable(
-        functools.partial(_map_runs, rows=dataset.select_columns(columns), map_fn=map_fn), None, cache_file_name
+        functools.partial(_map_runs, rows=_formatted_columns(dataset, columns), map_fn=map_fn), None, cache_file_name
     )
 
     def map_runs(**operation_kwargs) -> Dataset:
@@ -549,9 +563,10 @@ def coordinated_balanced_map(
             **operation_kwargs,
         )
 
-    return coordinated_dataset_operation(
+    mapped = coordinated_dataset_operation(
         map_runs, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
     )
+    return _with_transmitted_format(mapped, dataset)
 
 
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:

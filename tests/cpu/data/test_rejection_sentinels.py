@@ -297,6 +297,16 @@ def test_tokenize_dataset_text_mode_refuses_a_text_field_holding_no_strings(text
         tokenize_dataset(dataset, _WordTokenizer(), config)
 
 
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_tokenize_dataset_text_mode_bakes_a_numpy_formatted_source_like_a_python_one(num_proc):
+    dataset = Dataset.from_dict({"text": ["", "a few real words here", "two words"] * 50})
+    config = PreprocessingConfig(model_name_or_path="fake/model", mode="text", max_length=16, num_proc=num_proc)
+
+    baked = tokenize_dataset(dataset.with_format("numpy"), _WordTokenizer(), config)
+
+    assert baked.with_format(None).to_dict() == tokenize_dataset(dataset, _WordTokenizer(), config).to_dict()
+
+
 def test_tokenize_dataset_all_rejected_still_fails_loud():
     """A split whose every row is rejected raises and does not train on nothing."""
     dataset = Dataset.from_dict({"text": ["", "", ""]})

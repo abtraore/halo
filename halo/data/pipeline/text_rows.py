@@ -157,10 +157,13 @@ def build_chat_row_processor(
 
 
 def _encodes_a_batch_alike(tokenizer: PreTrainedTokenizer) -> bool:
-    """Whether the tokenizer encodes a batch through its library's own step: a model class overriding ``_encode_plus``
-    may treat one text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string only)."""
-    owner = next((cls for cls in tokenizer.__class__.__mro__ if "_encode_plus" in vars(cls)), None)
-    return owner is not None and owner.__module__.startswith("transformers.tokenization_")
+    """Whether every step a call takes to encode a batch is the library's own: a model class overriding one may treat
+    one text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string only)."""
+    for step in ("__call__", "_encode_plus"):
+        owner = next((cls for cls in tokenizer.__class__.__mro__ if step in vars(cls)), None)
+        if owner is not None and not owner.__module__.startswith("transformers.tokenization_"):
+            return False
+    return True
 
 
 def text_row_costs(dataset: Dataset, text_field: str) -> np.ndarray:
@@ -196,12 +199,14 @@ def build_text_batch_processor(
     encodes_batches = _encodes_a_batch_alike(tokenizer)
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
-        texts = [text for text in batch.get(text_field) or [] if isinstance(text, str) and text]
+        column = batch.get(text_field)
+        texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
         if encodes_batches:
             encoded = _encode(tokenizer, texts) if texts else []
         else:
             encoded = [_encode(tokenizer, text) for text in texts]
-        input_ids = [ids[:cap] + eos for ids in encoded]
+        # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.
+        input_ids = [ids for ids in (ids[:cap] + eos for ids in encoded) if ids]
         offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
         np.cumsum([len(ids) for ids in input_ids], out=offsets[1:])
         return pa.table(

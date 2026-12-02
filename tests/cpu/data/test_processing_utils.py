@@ -3,6 +3,7 @@ import functools
 import json
 from types import SimpleNamespace
 
+import numpy as np
 import pyarrow as pa
 import pytest
 from datasets import Dataset
@@ -351,6 +352,39 @@ def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
     per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
     assert out.column("input_ids").to_pylist() == per_document
     assert tokenizer(texts, add_special_tokens=False)["input_ids"] != per_document  # the hook tells them apart
+
+
+def test_text_batch_processor_writes_no_row_for_text_that_encodes_to_nothing():
+    """Whitespace, or anything else the tokenizer reads as no token, writes no row without an EOS to carry."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
+    out = process({"text": ["a b", "   ", "\t\n"]})
+    assert out.column("input_ids").to_pylist() == [tokenizer("a b", add_special_tokens=False)["input_ids"]]
+
+
+def test_text_batch_processor_reads_a_batch_formatted_as_arrays():
+    process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, append_eos=False)
+    out = process({"text": np.array(["a b", "", "c"], dtype=object)})
+    assert len(out) == 2
+
+
+def test_a_tokenizer_overriding_its_call_is_called_once_per_document():
+    """A class overriding ``__call__`` may treat one text and a batch apart too."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+
+    class _SingleTextCall(type(tokenizer)):
+        def __call__(self, text, *args, **kwargs):
+            encoded = super().__call__(text, *args, **kwargs)
+            if isinstance(text, str):
+                encoded["input_ids"] = encoded["input_ids"][::-1]
+            return encoded
+
+    tokenizer.__class__ = _SingleTextCall
+    texts = ["a b c", "d e f g"]
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    assert out.column("input_ids").to_pylist() == [
+        tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts
+    ]
 
 
 def test_the_text_batch_processor_cache_key_sees_every_captured_value(caplog, monkeypatch):
