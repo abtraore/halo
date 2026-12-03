@@ -24,6 +24,7 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
+from halo.model_loading.tokenizer_backend import GigatokenTextEncoder, build_gigatoken_text_encoder
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.ranks import is_global_main_process
 
@@ -219,6 +220,42 @@ def _batch_encoding(tokenizer: PreTrainedTokenizer) -> str:
     return "call"
 
 
+def _process_text_batch(
+    batch: dict[str, list],
+    *,
+    tokenizer: PreTrainedTokenizer,
+    text_field: str,
+    cap: int | None,
+    eos: list[int],
+    text_encoder: GigatokenTextEncoder | None,
+) -> pa.Table:
+    """:func:`build_text_batch_processor`'s batch map. gigatoken encodes where the batch would take the backend path
+    and ``text_encoder`` was verified on this tokenizer as it stands."""
+    column = batch.get(text_field)
+    texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
+    encoding = _batch_encoding(tokenizer)
+    if not texts:
+        encoded = []
+    elif encoding == "backend" and text_encoder is not None and text_encoder.is_built_for(tokenizer):
+        encoded = text_encoder(texts)
+    elif encoding == "backend":
+        encoded = _encode_in_backend(tokenizer, texts)
+    elif encoding == "call":
+        encoded = _encode(tokenizer, texts)
+    else:
+        encoded = [_encode(tokenizer, text) for text in texts]
+    # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.
+    input_ids = [ids for ids in (ids[:cap] + eos for ids in encoded) if ids]
+    offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
+    np.cumsum([len(ids) for ids in input_ids], out=offsets[1:])
+    return pa.table(
+        {
+            "input_ids": pa.array(input_ids, type=pa.list_(pa.int32())),
+            "attention_mask": pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.ones(offsets[-1], np.int8))),
+        }
+    )
+
+
 def build_text_batch_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -227,37 +264,20 @@ def build_text_batch_processor(
     truncate: bool = True,
 ) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map (``batched=True``) of raw-text (pretraining) documents to token rows: one row per document holding
-    text, ending in an EOS so packing keeps boundaries. A batch is encoded as :func:`_batch_encoding` picks and returns
-    as an Arrow table at the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from
-    the row lengths). ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it,
-    ``bfd`` drops it)."""
+    text, ending in an EOS so packing keeps boundaries. A batch is encoded as :func:`_batch_encoding` picks, the backend
+    path through gigatoken where :func:`build_gigatoken_text_encoder` gives an encoder, and returns as an Arrow table at
+    the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from the row lengths).
+    ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
+    encoding = _batch_encoding(tokenizer)
+    # Built here, once: forked map workers inherit it.
+    text_encoder = build_gigatoken_text_encoder(tokenizer) if encoding == "backend" else None
     if is_global_main_process():
-        logger.info(f"The text map encodes each batch by {_batch_encoding(tokenizer)} ({type(tokenizer).__name__}).")
-
-    def process_batch(batch: dict[str, list]) -> pa.Table:
-        column = batch.get(text_field)
-        texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
-        encoding = _batch_encoding(tokenizer)
-        if not texts:
-            encoded = []
-        elif encoding == "backend":
-            encoded = _encode_in_backend(tokenizer, texts)
-        elif encoding == "call":
-            encoded = _encode(tokenizer, texts)
-        else:
-            encoded = [_encode(tokenizer, text) for text in texts]
-        # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.
-        input_ids = [ids for ids in (ids[:cap] + eos for ids in encoded) if ids]
-        offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
-        np.cumsum([len(ids) for ids in input_ids], out=offsets[1:])
-        return pa.table(
-            {
-                "input_ids": pa.array(input_ids, type=pa.list_(pa.int32())),
-                "attention_mask": pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.ones(offsets[-1], np.int8))),
-            }
-        )
-
-    return process_batch
+        how = "gigatoken" if text_encoder is not None else encoding
+        logger.info(f"The text map encodes each batch by {how} ({type(tokenizer).__name__}).")
+    # A partial, so the map's cache key reads every bound value.
+    return functools.partial(
+        _process_text_batch, tokenizer=tokenizer, text_field=text_field, cap=cap, eos=eos, text_encoder=text_encoder
+    )

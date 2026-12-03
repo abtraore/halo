@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 from datasets import Dataset
 from PIL import Image
+from tokenizers import AddedToken, normalizers, pre_tokenizers
+from tokenizers import Tokenizer as RustTokenizer
+from tokenizers.models import BPE
 
+from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
@@ -20,7 +24,8 @@ from halo.model_loading.tokenizer_backend import (
     resolve_tokenizer_backend,
 )
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
-from tests.common.models import PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
+from tests.common.models import INKLING_SMALL, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
+from tests.common.tiny_models import word_level_tokenizer
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
 
 MODEL_NAME = QWEN3_0_6B
@@ -180,15 +185,25 @@ def test_tokenize_dataset_backend_parity(mode):
 
 
 class _FakeGigatoken:
-    """``corrupt=None`` is a faithful backend."""
+    """``corrupt=None`` is a faithful backend. Its batch encode reads a copy of the backend taken at construction, as
+    gigatoken builds its own tables, so a token added to the tokenizer later reaches it only through a rebuild.
+    ``corrupt_batch`` alters ``encode_batch_list``'s ids; ``refuse`` raises at construction, as gigatoken does for a
+    pre-tokenizer it does not implement."""
 
-    def __init__(self, corrupt=None):
+    def __init__(self, corrupt=None, corrupt_batch=None, refuse=False):
         self._corrupt = corrupt
+        self._corrupt_batch = corrupt_batch
+        self.batches = []
         outer = self
 
         class Tokenizer:
             def __init__(self, hf):
+                if refuse:
+                    raise RuntimeError("Unknown pre_tokenizer Split regexes")
                 self._hf = hf
+                self._copy = RustTokenizer.from_str(hf.backend_tokenizer.to_str())
+                self._copy.no_truncation()
+                self._copy.no_padding()
 
             def as_hf(self):
                 def _encode(text, **kwargs):
@@ -198,6 +213,11 @@ class _FakeGigatoken:
                     return out
 
                 return _encode
+
+            def encode_batch_list(self, texts, parallel=None):
+                outer.batches.append(list(texts))
+                ids = [encoding.ids for encoding in self._copy.encode_batch(texts, add_special_tokens=False)]
+                return outer._corrupt_batch(texts, ids) if outer._corrupt_batch is not None else ids
 
         self.Tokenizer = Tokenizer
 
@@ -245,6 +265,250 @@ def test_a_backend_that_diverges_only_on_a_batch_is_rejected(monkeypatch):
     tokenizer = load_cached_tokenizer(MODEL_NAME)
     with pytest.raises(ValueError, match="on a batch"):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
+
+
+_WORDS = ("a", "b", "c", "d", "e", "f", "g")
+_TEXTS = ["a b c d", "g f", "e e e e e e", "c <eos> d", "acb A,b"]
+
+
+class _Lowercase:
+    def normalize(self, normalized):
+        normalized.lowercase()
+
+
+class _SpaceSplit:
+    def pre_tokenize(self, pretok):
+        pretok.split(lambda _, piece: piece.split(" ", "removed"))
+
+
+def _hf_ids(tokenizer, texts):
+    return tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+
+def _set_backend(tokenizer, part, value):
+    setattr(tokenizer.backend_tokenizer, part, value)
+
+
+def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypatch):
+    """Anti-vacuity for the refusals below: a faithful backend gives an encoder, and it encodes as the tokenizer."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    tokenizer = word_level_tokenizer(_WORDS)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None and encoder.is_built_for(tokenizer)
+    assert encoder(_TEXTS) == _hf_ids(tokenizer, _TEXTS)
+
+
+@pytest.mark.parametrize(
+    "corrupt_batch",
+    [
+        pytest.param(
+            lambda texts, ids: [row[:-1] if "\u200b" in text else row for text, row in zip(texts, ids, strict=True)],
+            id="one-probe",
+        ),
+        pytest.param(lambda texts, ids: [row[::-1] for row in ids] if len(texts) > 1 else ids, id="batch-only"),
+        pytest.param(lambda texts, ids: [row[::-1] for row in ids] if len(texts) == 1 else ids, id="single-only"),
+        pytest.param(
+            lambda texts, ids: [row[:-1] if "x<eos>y" in text else row for text, row in zip(texts, ids, strict=True)],
+            id="added-token-in-a-word",
+        ),
+    ],
+)
+def test_no_text_encoder_where_gigatoken_differs_on_a_probe(monkeypatch, corrupt_batch):
+    """One token off on one probe, or on a batch but not one text at a time, or the reverse, keeps the HF encode."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(corrupt_batch=corrupt_batch))
+    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        pytest.param(
+            lambda tokenizer: tokenizer.add_tokens([AddedToken("zz", single_word=True)]),
+            "single_word",
+            id="single-word",
+        ),
+        pytest.param(
+            lambda tokenizer: (
+                _set_backend(tokenizer, "normalizer", normalizers.Replace("é", "e")),
+                tokenizer.add_tokens([AddedToken("zz", normalized=True)]),
+            ),
+            "normalized text",
+            id="normalized-added-token",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer, "normalizer", normalizers.Sequence([normalizers.Strip(), normalizers.NFC()])
+            ),
+            "holds NFC",
+            id="nfc-in-a-sequence",
+        ),
+        pytest.param(lambda tokenizer: setattr(tokenizer, "split_special_tokens", True), "split_special", id="split"),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer, "model", BPE({"<unk>": 0, "<eos>": 1, "a": 2, "b": 3, "ab": 4}, [("a", "b")], dropout=0.5)
+            ),
+            "dropout",
+            id="bpe-dropout",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer,
+                "model",
+                BPE(
+                    {"<unk>": 0, "<eos>": 1, "a": 2, "##b": 3, "ab": 4}, [("a", "##b")], continuing_subword_prefix="##"
+                ),
+            ),
+            "continuing_subword_prefix",
+            id="bpe-word-pieces",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(tokenizer, "normalizer", normalizers.Normalizer.custom(_Lowercase())),
+            "custom",
+            id="custom-normalizer",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer, "pre_tokenizer", pre_tokenizers.PreTokenizer.custom(_SpaceSplit())
+            ),
+            "custom",
+            id="custom-pre-tokenizer",
+        ),
+    ],
+)
+def test_no_text_encoder_for_a_setting_gigatoken_does_not_follow(monkeypatch, caplog, change, reason):
+    """gigatoken matches every added token whole, anywhere and on the raw text, and takes every merge, so a tokenizer
+    set otherwise keeps the HF encode, whatever the probes show (the fake here is faithful on every one)."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    tokenizer = word_level_tokenizer(_WORDS)
+    change(tokenizer)
+    with caplog.at_level("INFO", logger=tb.__name__):
+        assert tb.build_gigatoken_text_encoder(tokenizer) is None
+    assert reason in caplog.text
+
+
+def test_no_text_encoder_without_gigatoken_or_where_it_refuses_the_tokenizer(monkeypatch):
+    monkeypatch.setattr(tb, "gigatoken", None)
+    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(refuse=True))
+    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+
+
+def test_a_text_holding_a_code_point_newer_than_python_unicode_takes_the_tokenizer(monkeypatch):
+    """gigatoken's regex classes letters and digits of Unicode 17.0 (U+088F, an Arabic letter) that the tokenizers
+    library's does not: a text holding one is encoded by the tokenizer, the rest of its batch by gigatoken."""
+    fake = _FakeGigatoken(
+        corrupt_batch=lambda texts, ids: [
+            row[::-1] if "\u088f" in text else row for text, row in zip(texts, ids, strict=True)
+        ]
+    )
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = word_level_tokenizer(_WORDS)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    texts = ["a b", "\u088f a b", "c d"]
+    fake.batches.clear()
+    assert encoder(texts) == _hf_ids(tokenizer, texts)
+    assert encoder(texts[1:2]) == _hf_ids(tokenizer, texts[1:2])
+    assert fake.batches == [["a b", "c d"]]
+    assert fake.Tokenizer(tokenizer).encode_batch_list(texts) != _hf_ids(tokenizer, texts)
+
+
+def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkeypatch):
+    """A map worker started by spawn unpickles the encoder with its tokenizer: it rebuilds the Rust side, still knows
+    the tokenizer as the one it was verified on, and a tokenizer changed before the pickle does not pass."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = word_level_tokenizer(_WORDS)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    restored_tokenizer, restored = pickle.loads(pickle.dumps((tokenizer, encoder)))
+    assert restored._encoder is None and restored.is_built_for(restored_tokenizer)
+    fake.batches.clear()
+    assert restored(_TEXTS) == _hf_ids(tokenizer, _TEXTS)
+    assert fake.batches == [_TEXTS]
+    tokenizer.add_tokens(["c d"])
+    changed_tokenizer, changed = pickle.loads(pickle.dumps((tokenizer, encoder)))
+    assert not changed.is_built_for(changed_tokenizer)
+
+
+def test_the_text_map_encodes_through_a_verified_gigatoken(monkeypatch, caplog):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = word_level_tokenizer(_WORDS)
+    with caplog.at_level("INFO", logger="halo.data.pipeline.text_rows"):
+        process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
+    fake.batches.clear()
+    out = process({"text": _TEXTS})
+    assert fake.batches == [_TEXTS]
+    assert out.column("input_ids").to_pylist() == _hf_ids(tokenizer, _TEXTS)
+    assert "encodes each batch by gigatoken" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda tokenizer: tokenizer.add_tokens(["c d"]), id="added-token"),
+        pytest.param(lambda tokenizer: setattr(tokenizer, "split_special_tokens", True), id="split-specials"),
+        pytest.param(
+            lambda tokenizer: tokenizer.add_special_tokens({"additional_special_tokens": ["c"]}),
+            id="vocabulary-word-made-special",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(tokenizer, "normalizer", normalizers.Lowercase()), id="normalizer"
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(tokenizer, "pre_tokenizer", pre_tokenizers.WhitespaceSplit()),
+            id="pre-tokenizer",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(tokenizer, "normalizer", normalizers.Normalizer.custom(_Lowercase())),
+            id="custom-normalizer",
+        ),
+        pytest.param(
+            lambda tokenizer: setattr(
+                tokenizer, "_tokenizer", word_level_tokenizer(tuple(reversed(_WORDS))).backend_tokenizer
+            ),
+            id="backend-of-the-same-shape",
+        ),
+    ],
+)
+def test_a_tokenizer_changed_after_the_processor_was_built_leaves_gigatoken(monkeypatch, change):
+    """gigatoken reads the tokenizer once, at build: a later change to what decides its ids (a vocabulary word made
+    special keeps the tokenizer's length) would not reach it, so the batch takes the HF encode."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = word_level_tokenizer(_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
+    change(tokenizer)
+    fake.batches.clear()
+    out = process({"text": _TEXTS})
+    assert fake.batches == []
+    assert out.column("input_ids").to_pylist() == _hf_ids(tokenizer, _TEXTS)
+    assert _hf_ids(tokenizer, _TEXTS) != fake.Tokenizer(word_level_tokenizer(_WORDS)).encode_batch_list(_TEXTS)
+
+
+def test_the_real_text_encoder_matches_the_tokenizer():
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(INKLING_SMALL)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None
+    # gigatoken alone splits the last two otherwise: Unicode 17.0 letters and digits.
+    texts = [
+        *tb._PROBE_TEXTS,
+        tokenizer.apply_chat_template(CONVERSATIONS[0], tokenize=False),
+        "plain 🚀 text",
+        "\u088f's",
+        "\U00011de01234",
+    ]
+    assert encoder(texts) == _hf_ids(tokenizer, texts)
+    assert pickle.loads(pickle.dumps(encoder))(texts) == _hf_ids(tokenizer, texts)
+
+
+def test_a_real_nfc_tokenizer_keeps_the_hf_encode(caplog):
+    """Qwen3 normalizes to NFC, which the tokenizers library and gigatoken reorder apart around a Unicode 10.0 mark
+    (U+0C3C after U+0301)."""
+    pytest.importorskip("gigatoken")
+    with caplog.at_level("INFO", logger=tb.__name__):
+        assert tb.build_gigatoken_text_encoder(load_cached_tokenizer(MODEL_NAME)) is None
+    assert "holds NFC" in caplog.text
 
 
 if __name__ == "__main__":

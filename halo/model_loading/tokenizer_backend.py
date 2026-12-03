@@ -1,13 +1,18 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
-encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids."""
+encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Also the
+gigatoken batch encoder the raw-text map uses under ``hf`` where it matches the tokenizer's call on that probe set."""
 
 from __future__ import annotations
 
+import json
 import logging
+import unicodedata
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+from halo.runtime.ranks import is_global_main_process
+
 if TYPE_CHECKING:
-    from transformers import PreTrainedTokenizer
+    from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
 
 try:
     import gigatoken
@@ -23,11 +28,19 @@ _PROBE_TEXTS = (
     "The quick brown fox jumps over the lazy dog. 12345",
     "Ünïcodé — em—dashes… “quotes” and emoji 🚀🔥",
     "def f(x):\n\treturn x * 2  # comment\n\n\n   trailing   spaces   ",
+    "  leading,   inner\t\ttabs\r\nCRLF\n\n\nruns of newlines and a trailing space ",
+    "1 12 123 1234 12345678901234567890 3.14159 1,000,000 0x1F 2026-12-03",
+    "it's I'M you're THEY'LL we've she'd don't 'quoted' O'Brien",
+    "中文 日本語のテキスト 한국어 العربية हिन्दी ภาษาไทย русский ελληνικά עברית",
+    "é à ñ zero​width‍﻿ nbsp thin ideographic　space",
+    "control \x00\x01\x07\x1b\x7f chars, family 👨‍👩‍👧‍👦 skin 👍🏽 flag 🇫🇷 math ∑∫√∞≠≤",
+    "!!!???...,,,;;;:::---___***###@@@$$$%%%^^^&&&((()))[[[]]]{{{}}}",
 )
 # Cap the special-token join probe (a tokenizer can declare hundreds of specials).
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+_ASCII_BYTES = bytes(range(128))
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -79,6 +92,93 @@ class GigatokenTokenizerProxy:
         return (_rebuild_proxy, (self._wrapped,))
 
 
+def _encoding_state(tokenizer: PreTrainedTokenizerFast) -> tuple | None:
+    """What decides a fast tokenizer's ids besides its model's vocabulary and merges: the special-token split, the
+    model's vocabulary size and options, the added tokens with their matching flags, the normalizer and the
+    pre-tokenizer. None where the normalizer or pre-tokenizer is a custom Python one, which tokenizers cannot
+    serialize. Cheap enough to read per batch, where a count with the added tokens builds the whole vocabulary."""
+    backend = tokenizer.backend_tokenizer
+    try:
+        components = tuple(
+            None if part is None else part.__getstate__() for part in (backend.normalizer, backend.pre_tokenizer)
+        )
+    except Exception:  # tokenizers raises a bare Exception for a custom component
+        return None
+    model = backend.model
+    return (
+        tokenizer.split_special_tokens,
+        backend.get_vocab_size(with_added_tokens=False),
+        tuple(
+            (index, token.content, token.special, token.single_word, token.lstrip, token.rstrip, token.normalized)
+            for index, token in backend.get_added_tokens_decoder().items()
+        ),
+        components,
+        type(model).__name__,
+        tuple(
+            getattr(model, name, None)
+            for name in (
+                "dropout",
+                "unk_token",
+                "fuse_unk",
+                "byte_fallback",
+                "ignore_merges",
+                "continuing_subword_prefix",
+                "end_of_word_suffix",
+            )
+        ),
+    )
+
+
+def _holds_unassigned_code_point(text: str) -> bool:
+    """Whether ``text`` holds a code point Python's Unicode database (15.0 on Python 3.12) leaves unassigned. gigatoken's
+    regex classes the letters, marks and digits Unicode 16.0 and 17.0 added, where the tokenizers library's does not,
+    so a contraction or a digit group next to one splits otherwise. Looks only at the non-ASCII characters."""
+    if text.isascii():
+        return False
+    rest = text.encode("utf-8", "surrogatepass").translate(None, _ASCII_BYTES).decode("utf-8", "surrogatepass")
+    return any(unicodedata.category(char) == "Cn" for char in set(rest))
+
+
+class GigatokenTextEncoder:
+    """``tokenizer(texts, add_special_tokens=False)``'s ids for the tokenizer state it was verified on, through
+    gigatoken's single-threaded batch encode, a text holding a code point newer than Python's Unicode database through
+    the tokenizer itself. A forked worker uses the Rust tokenizer it inherits; pickling drops it, and the receiving
+    process rebuilds it lazily."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+        self._hf = tokenizer
+        self._backend = tokenizer.backend_tokenizer
+        self._state = _encoding_state(tokenizer)
+        self._encoder = gigatoken.Tokenizer(tokenizer)
+
+    def __call__(self, texts: list[str]) -> list[list[int]]:
+        if self._encoder is None:
+            self._encoder = gigatoken.Tokenizer(self._hf)
+        newer = [_holds_unassigned_code_point(text) for text in texts]
+        if not any(newer):
+            return self._encoder.encode_batch_list(texts, parallel=False)
+        own = [text for text, new in zip(texts, newer, strict=True) if new]
+        rest = [text for text, new in zip(texts, newer, strict=True) if not new]
+        own_ids = iter(
+            self._hf(own, add_special_tokens=False, return_attention_mask=False, verbose=False)["input_ids"]
+        )
+        fast_ids = iter(self._encoder.encode_batch_list(rest, parallel=False) if rest else [])
+        return [next(own_ids) if new else next(fast_ids) for new in newer]
+
+    def is_built_for(self, tokenizer: PreTrainedTokenizer) -> bool:
+        """Whether ``tokenizer`` is the one this was verified on, on the same Rust backend, with every setting
+        :func:`_encoding_state` reads unchanged since. A model replaced in place by one of the same type, size and
+        options passes: telling them apart would serialize the whole vocabulary per batch."""
+        return (
+            tokenizer is self._hf
+            and tokenizer.backend_tokenizer is self._backend
+            and _encoding_state(tokenizer) == self._state
+        )
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {**self.__dict__, "_encoder": None}
+
+
 def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
     probes = list(_PROBE_TEXTS)
     special_tokens = [tok for tok in tokenizer.all_special_tokens if isinstance(tok, str)]
@@ -123,6 +223,72 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                         f"{expected[:10]}... != {actual[:10]}... "
                         f"This tokenizer is not gigatoken-compatible; use tokenizer_backend='hf'."
                     )
+
+
+def _find_unverified_normalizer(normalizer: Any) -> str | None:
+    """The first kind in ``normalizer``, read through a ``Sequence``, that gigatoken was not checked against on every
+    assigned code point, or None. The tokenizers library's Unicode normalization forms read older tables than
+    gigatoken's (it neither reorders nor blocks around 108 combining marks of Unicode 10.0 to 15.0)."""
+    pending = [] if normalizer is None else [json.loads(normalizer.__getstate__())]
+    while pending:
+        part = pending.pop()
+        if part["type"] == "Sequence":
+            pending.extend(part["normalizers"])
+        elif part["type"] not in ("Replace", "Prepend", "Strip"):
+            return part["type"]
+    return None
+
+
+def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None:
+    """Why gigatoken cannot give ``tokenizer``'s ids, whatever the probes show, or None: gigatoken matches every added
+    token whole, anywhere and on the raw text, takes every merge, and marks no word piece."""
+    if tuple(int(part) for part in unicodedata.unidata_version.split(".")) > (15, 0, 0):
+        return f"Python's Unicode database is {unicodedata.unidata_version}, newer than the tokenizers library's regex"
+    if _encoding_state(tokenizer) is None:
+        return "its normalizer or pre-tokenizer is a custom Python one"
+    backend = tokenizer.backend_tokenizer
+    added = backend.get_added_tokens_decoder().values()
+    normalizer = _find_unverified_normalizer(backend.normalizer)
+    if normalizer is not None:
+        return f"its normalizer holds {normalizer}, not checked against gigatoken on every code point"
+    if tokenizer.split_special_tokens:
+        return "it splits special tokens (split_special_tokens)"
+    if any(token.single_word for token in added):
+        return "an added token matches whole words only (single_word)"
+    if backend.normalizer is not None and any(token.normalized for token in added):
+        return "an added token is matched on the normalized text"
+    if getattr(backend.model, "dropout", None):
+        return "its BPE model skips merges at random (dropout)"
+    if getattr(backend.model, "continuing_subword_prefix", None) or getattr(backend.model, "end_of_word_suffix", None):
+        return "its model marks word pieces (continuing_subword_prefix or end_of_word_suffix)"
+    return None
+
+
+def _is_faithful_on_probes(encoder: GigatokenTextEncoder, tokenizer: PreTrainedTokenizerFast) -> bool:
+    """Whether ``encoder`` gives ``tokenizer(text, add_special_tokens=False)``'s ids on every equivalence probe and on
+    every added token inside a word, the probes encoded as one batch and one by one."""
+    added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
+    probes = [*_equivalence_probes(tokenizer), "".join(f"x{token}y {token}\n" for token in added)]
+    expected = tokenizer(probes, add_special_tokens=False)["input_ids"]
+    return encoder(probes) == expected and [encoder([text])[0] for text in probes] == expected
+
+
+def build_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> GigatokenTextEncoder | None:
+    """A :class:`GigatokenTextEncoder` for ``tokenizer``, or None where gigatoken is not installed, the tokenizer has a
+    setting gigatoken does not follow, gigatoken cannot read it, or it gives other ids on a probe."""
+    if gigatoken is None:
+        return None
+    encoder, refusal = None, _find_text_encoder_refusal(tokenizer)
+    if refusal is None:
+        try:
+            encoder = GigatokenTextEncoder(tokenizer)
+        except Exception as exc:  # gigatoken raises RuntimeError on a model or pre-tokenizer it does not implement
+            refusal = f"gigatoken cannot read it ({exc})"
+    if encoder is not None and not _is_faithful_on_probes(encoder, tokenizer):
+        encoder, refusal = None, "gigatoken encodes a probe otherwise"
+    if refusal is not None and is_global_main_process():
+        logger.info("The text map keeps the HF encode for %s: %s.", tokenizer.name_or_path, refusal)
+    return encoder
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:

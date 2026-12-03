@@ -82,7 +82,7 @@ If dropping empties a split the script raises and names the usual cause: a wrong
 assistant turn. The same two causes are caught again after the label bake, where a probe of the first
 and last 64 rows raises when every label is `-100`.
 
-`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)).
+`--tokenizer_backend gigatoken`, from the optional extra `halo[gigatoken]`, encodes text to ids with the [gigatoken](https://github.com/marcelroed/gigatoken) Rust encoder, while chat templating and decoding stay on the model's tokenizer (`halo/model_loading/tokenizer_backend.py`). Tokenization ran about 6× faster on UltraChat 200K with Qwen3-0.6B. Token IDs are verified against the HF tokenizer at startup, and any divergence raises. VLM mode swaps the processor's inner tokenizer the same way, but image processing dominates there, so the gain is small. Training takes the same choice through its own `tokenizer_backend` field ([Configuration Reference](../reference/configuration-reference.md#commonscriptarguments)). Under `hf`, the raw-text map encodes through gigatoken as well wherever it gives the tokenizer's own ids, as [Output structure](#output-structure) says.
 
 With `--train_on_completions_only` the completion-only `labels` are baked into the saved dataset under the span policy the artifact's own runtime collator applies (`mask_batch_to_completion_spans`): marker tokens trained, each turn's terminator bounded by the next marker start and the next turn of another role, and a span restarting after a block the template writes into the model's own turn (Gemma 4's tool reply, [Collators](collators.md#eos-pad-and-the-response-template)).
 
@@ -187,7 +187,7 @@ artifact would carry `is_vlm: true` over rows holding no pixels, which training 
 | `--min_pixels` / `--max_pixels` | `None` | VLM image pixel bounds; refused without `--is_vlm` and on a processor that does not resize by pixel count (Gemma 4) |
 | `--num_shards` | `1` | `1` writes an unsharded dataset that trains at any data-parallel size. Above `1` see [Sharded loading](#sharded-loading) |
 | `--num_proc` | `HALO_DATASET_NUM_PROC` | Processes for dataset map. With neither set, every CPU the process may use but two, since the tool runs alone ([`HALO_DATASET_NUM_PROC`](../reference/configuration-reference.md#environment-variables)) |
-| `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer; `gigatoken` = Rust bulk encoder (see above) |
+| `--tokenizer_backend` | `hf` | `hf` = the model's tokenizer (a `--mode text` map encodes through gigatoken where it gives the same ids); `gigatoken` = Rust bulk encoder (see above) |
 | `--test_size` | `None` | Test split fraction (e.g. `0.01`), cut from `train` at a fixed seed; the split's index files go to `HF_DATASETS_CACHE`, so a read-only input works. Refused when the input already carries a `test`/`validation` split — point `--input` at the train split alone. Without it (and without a `test` or `validation` split in the input) the output is train-only: an unsharded one trains with the first 100 train rows warned in as a placeholder test split, and `--num_shards` above `1` is refused before tokenization, since training rejects a sharded dataset with no test split |
 | `--pad_token` / `--eos_token` / `--bos_token` | `None` | Override pad / EOS / BOS token. Recorded in `metadata.json` and re-checked at training time |
 | `--chat_template` | `None` | Override chat template (Jinja2 string, or a path to a `.jinja`/`.jinja2`/`.j2` file), applied whatever template the tokenizer ships. The resolved text is recorded and re-checked; training applies it over a shipped template only with `force_chat_template: true` |
@@ -285,7 +285,37 @@ an equal count of rows would leave the others waiting on the one with the longes
 rows alone, alike on every rank and on a resume at another worker count, and the rows come back in order. Its cache
 name holds the run size, so it never completes the shards a plain map left. A tokenizer whose model class overrides `_encode_plus` can encode one
 text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only), so it is called once per
-document. On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 8.3 s (the reference kit's map stage).
+document.
+
+Under `--tokenizer_backend hf`, a batch the library fast tokenizer would encode in its Rust backend goes through
+gigatoken's encoder instead, where the package is installed (the images install it) and gives the ids of the
+tokenizer's own call on every equivalence probe and on every added token inside a word, the probes encoded alone and
+as one batch (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once
+before the map, so forked workers inherit it, and each worker encodes single-threaded.
+
+The HF encode stays where the two could part:
+
+- gigatoken does not implement the tokenizer: it refuses a WordPiece model or a split pattern it has no fast path for.
+- The tokenizer has a setting gigatoken does not follow: an added token matched on whole words only (`single_word`) or
+  on normalized text, `split_special_tokens`, BPE dropout, a `continuing_subword_prefix` or `end_of_word_suffix`, or a
+  custom Python normalizer or pre-tokenizer.
+- Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`. The tokenizers library's Unicode
+  normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around 108 combining marks
+  of Unicode 10.0 to 15.0, so the Qwen family keeps the HF encode.
+- gigatoken encodes a probe otherwise, or Python's Unicode database is newer than 15.0.
+- For one batch: an added token, its flags, the normalizer, the pre-tokenizer, the model's options or the Rust backend
+  itself changed after the processor was built. A model replaced in place by one of the same type, size and options is
+  not seen.
+- For one text: it holds a code point Python's Unicode database (15.0) leaves unassigned. gigatoken's regex classes
+  the letters, marks and digits of Unicode 16.0 and 17.0, which the tokenizers library's does not, so a contraction or a
+  digit group next to one splits otherwise.
+
+The ids are checked on the probes only: on 22,000 random and FineWeb texts each, gigatoken gave the HF ids on all 20
+cached tokenizers it accepts, Inkling 2, gpt-oss, Gemma 4, Mistral, Nemotron and GLM among them, and the GPT-2, cl100k and
+o200k split regexes and `Replace`, `Prepend` and `Strip` agree with the tokenizers library's on every code point
+Unicode 15.0 assigns.
+
+On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 1.8 s through gigatoken and in 8.3 s with the HF encode (the reference kit's map stage).
 
 The filter dropping rejected rows in the other bakes (`coordinated_drop_rejected_rows`) checks a token-id column on its
 Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps. A column of
