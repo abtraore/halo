@@ -268,7 +268,7 @@ def test_a_backend_that_diverges_only_on_a_batch_is_rejected(monkeypatch):
 
 
 _WORDS = ("a", "b", "c", "d", "e", "f", "g")
-_TEXTS = ["a b c d", "g f", "e e e e e e", "c <eos> d", "acb A,b"]
+_TEXTS = ["a b c d", "g f", "e e e e e e", "c <eos> d", "c<eos>d", "acb A,b", "A B"]
 
 
 class _Lowercase:
@@ -279,6 +279,13 @@ class _Lowercase:
 class _SpaceSplit:
     def pre_tokenize(self, pretok):
         pretok.split(lambda _, piece: piece.split(" ", "removed"))
+
+
+def _tokenizer(words=_WORDS):
+    """A word-level tokenizer splitting on spaces through a pre-tokenizer gigatoken was checked against."""
+    tokenizer = word_level_tokenizer(words)
+    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Split(" ", "removed")
+    return tokenizer
 
 
 def _hf_ids(tokenizer, texts):
@@ -292,7 +299,7 @@ def _set_backend(tokenizer, part, value):
 def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypatch):
     """Anti-vacuity for the refusals below: a faithful backend gives an encoder, and it encodes as the tokenizer."""
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     assert encoder is not None and encoder.is_built_for(tokenizer)
     assert encoder(_TEXTS) == _hf_ids(tokenizer, _TEXTS)
@@ -316,7 +323,7 @@ def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypat
 def test_no_text_encoder_where_gigatoken_differs_on_a_probe(monkeypatch, corrupt_batch):
     """One token off on one probe, or on a batch but not one text at a time, or the reverse, keeps the HF encode."""
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(corrupt_batch=corrupt_batch))
-    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+    assert tb.build_gigatoken_text_encoder(_tokenizer()) is None
 
 
 @pytest.mark.parametrize(
@@ -341,6 +348,17 @@ def test_no_text_encoder_where_gigatoken_differs_on_a_probe(monkeypatch, corrupt
             ),
             "holds NFC",
             id="nfc-in-a-sequence",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer,
+                "pre_tokenizer",
+                pre_tokenizers.Sequence(
+                    [pre_tokenizers.Split(" ", "removed"), pre_tokenizers.CharDelimiterSplit("|")]
+                ),
+            ),
+            "holds CharDelimiterSplit",
+            id="pre-tokenizer-step-gigatoken-drops",
         ),
         pytest.param(lambda tokenizer: setattr(tokenizer, "split_special_tokens", True), "split_special", id="split"),
         pytest.param(
@@ -379,7 +397,7 @@ def test_no_text_encoder_for_a_setting_gigatoken_does_not_follow(monkeypatch, ca
     """gigatoken matches every added token whole, anywhere and on the raw text, and takes every merge, so a tokenizer
     set otherwise keeps the HF encode, whatever the probes show (the fake here is faithful on every one)."""
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     change(tokenizer)
     with caplog.at_level("INFO", logger=tb.__name__):
         assert tb.build_gigatoken_text_encoder(tokenizer) is None
@@ -388,9 +406,9 @@ def test_no_text_encoder_for_a_setting_gigatoken_does_not_follow(monkeypatch, ca
 
 def test_no_text_encoder_without_gigatoken_or_where_it_refuses_the_tokenizer(monkeypatch):
     monkeypatch.setattr(tb, "gigatoken", None)
-    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+    assert tb.build_gigatoken_text_encoder(_tokenizer()) is None
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(refuse=True))
-    assert tb.build_gigatoken_text_encoder(word_level_tokenizer(_WORDS)) is None
+    assert tb.build_gigatoken_text_encoder(_tokenizer()) is None
 
 
 def test_a_text_holding_a_code_point_newer_than_python_unicode_takes_the_tokenizer(monkeypatch):
@@ -402,7 +420,7 @@ def test_a_text_holding_a_code_point_newer_than_python_unicode_takes_the_tokeniz
         ]
     )
     monkeypatch.setattr(tb, "gigatoken", fake)
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     texts = ["a b", "\u088f a b", "c d"]
     fake.batches.clear()
@@ -417,7 +435,7 @@ def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkey
     the tokenizer as the one it was verified on, and a tokenizer changed before the pickle does not pass."""
     fake = _FakeGigatoken()
     monkeypatch.setattr(tb, "gigatoken", fake)
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     restored_tokenizer, restored = pickle.loads(pickle.dumps((tokenizer, encoder)))
     assert restored._encoder is None and restored.is_built_for(restored_tokenizer)
@@ -432,7 +450,7 @@ def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkey
 def test_the_text_map_encodes_through_a_verified_gigatoken(monkeypatch, caplog):
     fake = _FakeGigatoken()
     monkeypatch.setattr(tb, "gigatoken", fake)
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     with caplog.at_level("INFO", logger="halo.data.pipeline.text_rows"):
         process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
     fake.batches.clear()
@@ -455,7 +473,7 @@ def test_the_text_map_encodes_through_a_verified_gigatoken(monkeypatch, caplog):
             lambda tokenizer: _set_backend(tokenizer, "normalizer", normalizers.Lowercase()), id="normalizer"
         ),
         pytest.param(
-            lambda tokenizer: _set_backend(tokenizer, "pre_tokenizer", pre_tokenizers.WhitespaceSplit()),
+            lambda tokenizer: _set_backend(tokenizer, "pre_tokenizer", pre_tokenizers.Whitespace()),
             id="pre-tokenizer",
         ),
         pytest.param(
@@ -463,9 +481,7 @@ def test_the_text_map_encodes_through_a_verified_gigatoken(monkeypatch, caplog):
             id="custom-normalizer",
         ),
         pytest.param(
-            lambda tokenizer: setattr(
-                tokenizer, "_tokenizer", word_level_tokenizer(tuple(reversed(_WORDS))).backend_tokenizer
-            ),
+            lambda tokenizer: setattr(tokenizer, "_tokenizer", _tokenizer(tuple(reversed(_WORDS))).backend_tokenizer),
             id="backend-of-the-same-shape",
         ),
     ],
@@ -475,14 +491,14 @@ def test_a_tokenizer_changed_after_the_processor_was_built_leaves_gigatoken(monk
     special keeps the tokenizer's length) would not reach it, so the batch takes the HF encode."""
     fake = _FakeGigatoken()
     monkeypatch.setattr(tb, "gigatoken", fake)
-    tokenizer = word_level_tokenizer(_WORDS)
+    tokenizer = _tokenizer()
     process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
     change(tokenizer)
     fake.batches.clear()
     out = process({"text": _TEXTS})
     assert fake.batches == []
     assert out.column("input_ids").to_pylist() == _hf_ids(tokenizer, _TEXTS)
-    assert _hf_ids(tokenizer, _TEXTS) != fake.Tokenizer(word_level_tokenizer(_WORDS)).encode_batch_list(_TEXTS)
+    assert _hf_ids(tokenizer, _TEXTS) != fake.Tokenizer(_tokenizer()).encode_batch_list(_TEXTS)
 
 
 def test_the_real_text_encoder_matches_the_tokenizer():

@@ -302,6 +302,8 @@ The HF encode stays where the two could part:
 - Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`. The tokenizers library's Unicode
   normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around 108 combining marks
   of Unicode 10.0 to 15.0, so the Qwen family keeps the HF encode.
+- Its pre-tokenizer holds a kind other than `Split`, `ByteLevel` and `Metaspace`: gigatoken keeps only the `Split` steps
+  of a pre-tokenizer `Sequence` and drops the others (a `Digits` or `CharDelimiterSplit` step).
 - gigatoken encodes a probe otherwise, or Python's Unicode database is newer than 15.0.
 - For one batch: an added token, its flags, the normalizer, the pre-tokenizer, the model's options or the Rust backend
   itself changed after the processor was built. A model replaced in place by one of the same type, size and options is

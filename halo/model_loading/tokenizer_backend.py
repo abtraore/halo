@@ -225,16 +225,14 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                     )
 
 
-def _find_unverified_normalizer(normalizer: Any) -> str | None:
-    """The first kind in ``normalizer``, read through a ``Sequence``, that gigatoken was not checked against on every
-    assigned code point, or None. The tokenizers library's Unicode normalization forms read older tables than
-    gigatoken's (it neither reorders nor blocks around 108 combining marks of Unicode 10.0 to 15.0)."""
-    pending = [] if normalizer is None else [json.loads(normalizer.__getstate__())]
+def _find_unverified_kind(component: Any, verified: tuple[str, ...]) -> str | None:
+    """The first kind in a normalizer or pre-tokenizer, read through a ``Sequence``, outside ``verified``, or None."""
+    pending = [] if component is None else [json.loads(component.__getstate__())]
     while pending:
         part = pending.pop()
         if part["type"] == "Sequence":
-            pending.extend(part["normalizers"])
-        elif part["type"] not in ("Replace", "Prepend", "Strip"):
+            pending.extend(part.get("normalizers") or part.get("pretokenizers") or [])
+        elif part["type"] not in verified:
             return part["type"]
     return None
 
@@ -248,9 +246,16 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
         return "its normalizer or pre-tokenizer is a custom Python one"
     backend = tokenizer.backend_tokenizer
     added = backend.get_added_tokens_decoder().values()
-    normalizer = _find_unverified_normalizer(backend.normalizer)
-    if normalizer is not None:
-        return f"its normalizer holds {normalizer}, not checked against gigatoken on every code point"
+    # Checked on every code point Unicode 15.0 assigns. The library's normalization forms read older tables than
+    # gigatoken's (NFC orders 108 combining marks of Unicode 10.0 to 15.0 apart), and gigatoken keeps only the Split
+    # steps of a pre-tokenizer Sequence.
+    for role, part, verified in (
+        ("normalizer", backend.normalizer, ("Replace", "Prepend", "Strip")),
+        ("pre-tokenizer", backend.pre_tokenizer, ("Split", "ByteLevel", "Metaspace")),
+    ):
+        kind = _find_unverified_kind(part, verified)
+        if kind is not None:
+            return f"its {role} holds {kind}, which gigatoken was not checked against"
     if tokenizer.split_special_tokens:
         return "it splits special tokens (split_special_tokens)"
     if any(token.single_word for token in added):
