@@ -24,7 +24,6 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
-from halo.model_loading.tokenizer_backend import equivalence_probes
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.ranks import is_global_main_process
 
@@ -201,23 +200,23 @@ def _encode_in_backend(tokenizer: PreTrainedTokenizerFast, texts: list[str]) -> 
 def _batch_encoding(tokenizer: PreTrainedTokenizer) -> str:
     """How the text map encodes a batch: ``document``, one call per text, where a step of the tokenizer's call is not
     the library's own and may treat a text and a batch apart (CodeLlama splits ``<FILL_ME>`` out of a single string
-    only); ``backend``, straight through a library fast tokenizer's Rust backend, once it gives the call's ids on the
-    equivalence probes; else ``call``, one call per batch."""
+    only); ``backend``, straight through a library fast tokenizer's Rust backend, where every step the call takes
+    around it is the library's own too; else ``call``, one call per batch. Read off the class and the instance, so
+    every rank picks alike, and per batch, so a step set after the processor was built still counts."""
     if not all(_is_library_step(tokenizer, step) for step in ("__call__", "_encode_plus")):
         return "document"
     # type(), not isinstance(): a backend proxy such as gigatoken's reports the wrapped class.
-    if not issubclass(type(tokenizer), PreTrainedTokenizerFast) or not all(
-        _is_library_step(tokenizer, step) for step in ("set_truncation_and_padding", "_convert_encoding")
-    ):
-        return "call"
-    probes = equivalence_probes(tokenizer)
-    if _encode_in_backend(tokenizer, probes) != _encode(tokenizer, probes):
-        logger.warning(
-            f"The Rust backend of {tokenizer.name_or_path} encodes the equivalence probes apart from its own call, so "
-            f"the text map encodes through the call: the backend path no longer readies the backend as the call does."
+    if issubclass(type(tokenizer), PreTrainedTokenizerFast) and all(
+        _is_library_step(tokenizer, step)
+        for step in (
+            "_get_padding_truncation_strategies",
+            "_switch_to_input_mode",
+            "set_truncation_and_padding",
+            "_convert_encoding",
         )
-        return "call"
-    return "backend"
+    ):
+        return "backend"
+    return "call"
 
 
 def build_text_batch_processor(
@@ -235,13 +234,13 @@ def build_text_batch_processor(
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
-    encoding = _batch_encoding(tokenizer)
     if is_global_main_process():
-        logger.info(f"The text map encodes each batch by {encoding} ({type(tokenizer).__name__}).")
+        logger.info(f"The text map encodes each batch by {_batch_encoding(tokenizer)} ({type(tokenizer).__name__}).")
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         column = batch.get(text_field)
         texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
+        encoding = _batch_encoding(tokenizer)
         if not texts:
             encoded = []
         elif encoding == "backend":

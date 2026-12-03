@@ -285,7 +285,7 @@ an equal count of rows would leave the others waiting on the one with the longes
 rows alone, alike on every rank and on a resume at another worker count, and the rows come back in order. Its cache
 name holds the run size, so it never completes the shards a plain map left. A tokenizer whose model class overrides `_encode_plus` can encode one
 text and a batch differently (CodeLlama splits `<FILL_ME>` out of a single string only), so it is called once per
-document. On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 8.6 s.
+document. On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 8.3 s (the reference kit's map stage).
 
 The filter dropping rejected rows in the other bakes (`coordinated_drop_rejected_rows`) checks a token-id column on its
 Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps. A column of

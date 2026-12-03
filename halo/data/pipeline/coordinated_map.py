@@ -316,8 +316,8 @@ def coordinated_drop_rejected_rows(
     if len(found) != 1 or None in found:
         if is_global_main_process():
             logger.info(
-                f"Dropping rejected rows row by row: {filter_field!r} is not a token-id column read as Python lists in "
-                f"every split."
+                f"Dropping rejected rows row by row: the splits do not all hold {filter_field!r} as token-id lists of "
+                f"one shape, read as Python lists."
             )
         predicate = functools.partial(is_valid_example, filter_field=filter_field)
         return coordinated_filter(dataset, predicate, desc=desc, num_proc=num_proc)

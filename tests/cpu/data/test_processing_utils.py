@@ -7,6 +7,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 from datasets import Dataset
+from transformers.tokenization_utils_base import TruncationStrategy
 
 from halo.data.conversation import resolve_json_value
 from halo.data.pipeline import map_cache_key, text_rows, vlm_rows
@@ -422,16 +423,37 @@ def test_the_text_map_takes_the_backend_path_for_a_library_fast_tokenizer_and_sa
     assert "encodes each batch by backend" in caplog.text
 
 
-def test_a_backend_that_drifts_from_the_call_is_left_with_a_warning(monkeypatch, caplog):
-    """Should the call ever ready its backend otherwise, the probes catch it before any id is written."""
+def test_a_tokenizer_overriding_how_its_call_picks_truncation_goes_through_its_call():
+    """The backend path clears truncation itself, so a class that picks truncation its own way keeps its call."""
     tokenizer = word_level_tokenizer(_TEXT_WORDS)
-    library_path = text_rows._encode_in_backend
-    monkeypatch.setattr(
-        text_rows, "_encode_in_backend", lambda tok, texts: [ids[::-1] for ids in library_path(tok, texts)]
-    )
-    with caplog.at_level("WARNING", logger="halo.data.pipeline.text_rows"):
-        assert text_rows._batch_encoding(tokenizer) == "call"
-    assert "encodes the equivalence probes apart from its own call" in caplog.text
+
+    class _Capped(type(tokenizer)):
+        def _get_padding_truncation_strategies(self, *args, **kwargs):
+            padding, _, max_length, rest = super()._get_padding_truncation_strategies(*args, **kwargs)
+            return padding, TruncationStrategy.LONGEST_FIRST, 4, rest
+
+    tokenizer.__class__ = _Capped
+    texts = ["a b c d e f g", "g g g g g g"]
+    out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)({"text": texts})
+    assert text_rows._batch_encoding(tokenizer) == "call"
+    assert out.column("input_ids").to_pylist() == tokenizer(texts, add_special_tokens=False)["input_ids"]
+
+
+def test_a_step_set_after_the_processor_was_built_still_counts():
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
+    library_step = tokenizer._encode_plus
+
+    def reversed_for_one_text(text, *args, **kwargs):
+        encoded = library_step(text, *args, **kwargs)
+        if isinstance(text, str):
+            encoded["input_ids"] = encoded["input_ids"][::-1]
+        return encoded
+
+    tokenizer._encode_plus = reversed_for_one_text
+    texts = ["a b c", "d e f g"]
+    per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+    assert process({"text": texts}).column("input_ids").to_pylist() == per_document
 
 
 def test_a_tokenizer_overriding_its_call_is_called_once_per_document():

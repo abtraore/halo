@@ -79,9 +79,7 @@ class GigatokenTokenizerProxy:
         return (_rebuild_proxy, (self._wrapped,))
 
 
-def equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
-    """Texts that tell two encodings of one tokenizer apart: punctuation, unicode, code, its special tokens, its chat
-    template."""
+def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
     probes = list(_PROBE_TEXTS)
     special_tokens = [tok for tok in tokenizer.all_special_tokens if isinstance(tok, str)]
     if special_tokens:
@@ -105,7 +103,7 @@ def equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
 def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: GigatokenTokenizerProxy) -> None:
     """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated or truncated, one text
     per call or the probes as one batch, as a batched text map encodes them."""
-    probes = equivalence_probes(tokenizer)
+    probes = _equivalence_probes(tokenizer)
     expected = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in probes]
     if [list(ids) for ids in proxy(probes, add_special_tokens=False)["input_ids"]] != expected:
         raise ValueError(
