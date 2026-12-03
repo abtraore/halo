@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from datasets import Dataset
 from PIL import Image
-from tokenizers import AddedToken, normalizers, pre_tokenizers
+from tokenizers import AddedToken, Regex, normalizers, pre_tokenizers
 from tokenizers import Tokenizer as RustTokenizer
 from tokenizers.models import BPE
 
@@ -267,7 +267,7 @@ def test_a_backend_that_diverges_only_on_a_batch_is_rejected(monkeypatch):
         tb.resolve_tokenizer_backend(tokenizer, "gigatoken")
 
 
-_WORDS = ("a", "b", "c", "d", "e", "f", "g")
+_WORDS = ("a", "b", "c", "d", "e", "f", "g", "Ġ")
 _TEXTS = ["a b c d", "g f", "e e e e e e", "c <eos> d", "c<eos>d", "acb A,b", "A B"]
 
 
@@ -281,10 +281,20 @@ class _SpaceSplit:
         pretok.split(lambda _, piece: piece.split(" ", "removed"))
 
 
+def _gpt4_style(**byte_level):
+    return pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(r"\s+"), "isolated"),
+            pre_tokenizers.ByteLevel(**{"add_prefix_space": False, "use_regex": False, **byte_level}),
+        ]
+    )
+
+
 def _tokenizer(words=_WORDS):
-    """A word-level tokenizer splitting on spaces through a pre-tokenizer gigatoken was checked against."""
+    """A word-level tokenizer on a pre-tokenizer shape gigatoken reads alike: words and whitespace runs split apart,
+    each space then mapped to Ġ."""
     tokenizer = word_level_tokenizer(words)
-    tokenizer.backend_tokenizer.pre_tokenizer = pre_tokenizers.Split(" ", "removed")
+    tokenizer.backend_tokenizer.pre_tokenizer = _gpt4_style()
     return tokenizer
 
 
@@ -357,8 +367,34 @@ def test_no_text_encoder_where_gigatoken_differs_on_a_probe(monkeypatch, corrupt
                     [pre_tokenizers.Split(" ", "removed"), pre_tokenizers.CharDelimiterSplit("|")]
                 ),
             ),
-            "holds CharDelimiterSplit",
+            "Sequence[Split, CharDelimiterSplit]",
             id="pre-tokenizer-step-gigatoken-drops",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer, "pre_tokenizer", pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
+            ),
+            "pre-tokenizer ByteLevel",
+            id="byte-level-alone-without-its-regex",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(tokenizer, "pre_tokenizer", _gpt4_style(use_regex=True)),
+            "Sequence[Split, ByteLevel]",
+            id="byte-level-regex-after-a-split",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_backend(
+                tokenizer,
+                "pre_tokenizer",
+                pre_tokenizers.Sequence(
+                    [
+                        pre_tokenizers.Split(Regex(r"\s+"), "contiguous"),
+                        pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+                    ]
+                ),
+            ),
+            "Sequence[Split, ByteLevel]",
+            id="split-not-isolating",
         ),
         pytest.param(lambda tokenizer: setattr(tokenizer, "split_special_tokens", True), "split_special", id="split"),
         pytest.param(

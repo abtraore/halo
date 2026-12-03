@@ -302,8 +302,11 @@ The HF encode stays where the two could part:
 - Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`. The tokenizers library's Unicode
   normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around 108 combining marks
   of Unicode 10.0 to 15.0, so the Qwen family keeps the HF encode.
-- Its pre-tokenizer holds a kind other than `Split`, `ByteLevel` and `Metaspace`: gigatoken keeps only the `Split` steps
-  of a pre-tokenizer `Sequence` and drops the others (a `Digits` or `CharDelimiterSplit` step).
+- Its pre-tokenizer is none of the shapes gigatoken reads alike: regex `Split` steps isolating their matches followed by
+  a `ByteLevel` with neither regex nor prefix space (the GPT-4 style), a `ByteLevel` alone with its regex and no prefix
+  space, or a `Metaspace` alone. gigatoken reads every `Split` as isolating and not inverted, a lone `ByteLevel` always
+  with its regex and one in a `Sequence` never, and keeps only the `Split` steps of a `Sequence`, so Gemma 4 (a space
+  `Split` merged with the previous piece) keeps the HF encode too.
 - gigatoken encodes a probe otherwise, or Python's Unicode database is newer than 15.0.
 - For one batch: an added token, its flags, the normalizer, the pre-tokenizer, the model's options or the Rust backend
   itself changed after the processor was built. A model replaced in place by one of the same type, size and options is
@@ -312,8 +315,8 @@ The HF encode stays where the two could part:
   the letters, marks and digits of Unicode 16.0 and 17.0, which the tokenizers library's does not, so a contraction or a
   digit group next to one splits otherwise.
 
-The ids are checked on the probes only: on 22,000 random and FineWeb texts each, gigatoken gave the HF ids on all 20
-cached tokenizers it accepts, Inkling 2, gpt-oss, Gemma 4, Mistral, Nemotron and GLM among them, and the GPT-2, cl100k and
+The ids are checked on the probes only: on 22,000 random and FineWeb texts each, gigatoken gave the HF ids on all 18
+cached tokenizers it accepts, Inkling 2, gpt-oss, Mistral, Nemotron, GLM and LFM among them, and the GPT-2, cl100k and
 o200k split regexes and `Replace`, `Prepend` and `Strip` agree with the tokenizers library's on every code point
 Unicode 15.0 assigns.
 

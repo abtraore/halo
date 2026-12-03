@@ -129,7 +129,7 @@ def _encoding_state(tokenizer: PreTrainedTokenizerFast) -> tuple | None:
     )
 
 
-def _holds_unassigned_code_point(text: str) -> bool:
+def _has_unassigned_code_point(text: str) -> bool:
     """Whether ``text`` holds a code point Python's Unicode database (15.0 on Python 3.12) leaves unassigned. gigatoken's
     regex classes the letters, marks and digits Unicode 16.0 and 17.0 added, where the tokenizers library's does not,
     so a contraction or a digit group next to one splits otherwise. Looks only at the non-ASCII characters."""
@@ -154,7 +154,7 @@ class GigatokenTextEncoder:
     def __call__(self, texts: list[str]) -> list[list[int]]:
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._hf)
-        newer = [_holds_unassigned_code_point(text) for text in texts]
+        newer = [_has_unassigned_code_point(text) for text in texts]
         if not any(newer):
             return self._encoder.encode_batch_list(texts, parallel=False)
         own = [text for text, new in zip(texts, newer, strict=True) if new]
@@ -225,16 +225,53 @@ def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: Gigatoken
                     )
 
 
-def _find_unverified_kind(component: Any, verified: tuple[str, ...]) -> str | None:
-    """The first kind in a normalizer or pre-tokenizer, read through a ``Sequence``, outside ``verified``, or None."""
-    pending = [] if component is None else [json.loads(component.__getstate__())]
+def _find_unverified_normalizer(normalizer: Any) -> str | None:
+    """The first kind in ``normalizer``, read through a ``Sequence``, other than Replace, Prepend and Strip, or None.
+    Those three agree with gigatoken on every code point Unicode 15.0 assigns, while the library's normalization forms
+    read older tables than gigatoken's (NFC orders 108 combining marks of Unicode 10.0 to 15.0 apart)."""
+    pending = [] if normalizer is None else [json.loads(normalizer.__getstate__())]
     while pending:
         part = pending.pop()
         if part["type"] == "Sequence":
-            pending.extend(part.get("normalizers") or part.get("pretokenizers") or [])
-        elif part["type"] not in verified:
+            pending.extend(part["normalizers"])
+        elif part["type"] not in ("Replace", "Prepend", "Strip"):
             return part["type"]
     return None
+
+
+def _is_isolating_regex_split(part: dict[str, Any]) -> bool:
+    return (
+        part["type"] == "Split"
+        and "Regex" in part["pattern"]
+        and part["behavior"] == "Isolated"
+        and not part["invert"]
+    )
+
+
+def _find_unverified_pre_tokenizer(pre_tokenizer: Any) -> str | None:
+    """``pre_tokenizer``'s kinds where it is none of the shapes gigatoken reads as the library does, or None: regex
+    Splits isolating their matches then a ByteLevel with neither regex nor prefix space, a ByteLevel alone with its
+    regex and no prefix space, or a Metaspace alone. gigatoken reads every Split as isolating and not inverted, a
+    ByteLevel alone always with its regex and one in a Sequence never, and keeps only the Split steps of a Sequence."""
+    if pre_tokenizer is None:
+        return None
+    state = json.loads(pre_tokenizer.__getstate__())
+    if state["type"] == "Sequence":
+        *splits, last = state["pretokenizers"] or [state]
+        if (
+            splits
+            and all(_is_isolating_regex_split(part) for part in splits)
+            and last["type"] == "ByteLevel"
+            and not last["use_regex"]
+            and not last["add_prefix_space"]
+        ):
+            return None
+        return "Sequence[" + ", ".join(part["type"] for part in state["pretokenizers"]) + "]"
+    if state["type"] == "Metaspace" or (
+        state["type"] == "ByteLevel" and state["use_regex"] and not state["add_prefix_space"]
+    ):
+        return None
+    return state["type"]
 
 
 def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None:
@@ -246,16 +283,12 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
         return "its normalizer or pre-tokenizer is a custom Python one"
     backend = tokenizer.backend_tokenizer
     added = backend.get_added_tokens_decoder().values()
-    # Checked on every code point Unicode 15.0 assigns. The library's normalization forms read older tables than
-    # gigatoken's (NFC orders 108 combining marks of Unicode 10.0 to 15.0 apart), and gigatoken keeps only the Split
-    # steps of a pre-tokenizer Sequence.
-    for role, part, verified in (
-        ("normalizer", backend.normalizer, ("Replace", "Prepend", "Strip")),
-        ("pre-tokenizer", backend.pre_tokenizer, ("Split", "ByteLevel", "Metaspace")),
-    ):
-        kind = _find_unverified_kind(part, verified)
-        if kind is not None:
-            return f"its {role} holds {kind}, which gigatoken was not checked against"
+    normalizer = _find_unverified_normalizer(backend.normalizer)
+    if normalizer is not None:
+        return f"its normalizer holds {normalizer}, which gigatoken was not checked against"
+    pre_tokenizer = _find_unverified_pre_tokenizer(backend.pre_tokenizer)
+    if pre_tokenizer is not None:
+        return f"its pre-tokenizer {pre_tokenizer} is not one gigatoken reads alike"
     if tokenizer.split_special_tokens:
         return "it splits special tokens (split_special_tokens)"
     if any(token.single_word for token in added):
