@@ -1,0 +1,9 @@
+# The reference kit's result.json records tokenizer_sha256, the SHA-256 of the public tokenizer files. gitleaks'
+# generic-api-key rule reads the key name as a credential; this allows that one key with a 64-hex value and nothing else.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "the reference kit's tokenizer_sha256, a SHA-256 of public tokenizer files"
+regexTarget = "line"
+regexes = ['''^\s*"tokenizer_sha256": "[0-9a-f]{64}",?$''']
