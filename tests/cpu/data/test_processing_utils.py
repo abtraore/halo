@@ -320,6 +320,41 @@ def test_text_batch_processor_matches_one_call_per_document(append_eos, truncate
     assert out.schema.types == [pa.list_(pa.int32()), pa.list_(pa.int8())]
 
 
+@pytest.mark.parametrize(("outside", "edge"), [(2**31, 2**31 - 1), (-(2**31) - 1, -(2**31))], ids=["above", "below"])
+def test_text_batch_processor_refuses_a_token_id_int32_cannot_hold(monkeypatch, outside, edge):
+    """The ids column is int32, as datasets' writer gives it: an id past either end raises instead of wrapping."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
+    monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: [[1, outside] for _ in texts])
+    with pytest.raises(ValueError, match="int32"):
+        process({"text": ["a b"]})
+    monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: [[1, edge] for _ in texts])
+    assert process({"text": ["a b"]}).column("input_ids").to_pylist() == [[1, edge]]
+
+
+@pytest.mark.parametrize("dtype", [np.uint32, np.int64], ids=["gigatoken-uint32", "tokenizer-int64"])
+def test_text_rows_are_the_same_whatever_width_the_encoder_gives(dtype):
+    """gigatoken gives uint32 ids and the tokenizer's lists int64: an EOS id is written alike after both."""
+    table = text_rows._build_rows_table(np.array([3, 1]), np.array([5, 6, 7, 8], dtype=dtype), 2, [-1])
+    assert table.column("input_ids").to_pylist() == [[5, 6, -1], [8, -1]]
+
+
+@pytest.mark.parametrize("encoded", [[[1, 2], None], [[1, None]]], ids=["text", "id"])
+def test_text_batch_processor_refuses_a_none_from_the_tokenizer(monkeypatch, encoded):
+    """Arrow reads a None text as no row and a None id as a null: either would bake silently."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
+    monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: encoded)
+    with pytest.raises(ValueError, match="None"):
+        process({"text": ["a b", "c"]})
+
+
+def test_text_batch_processor_refuses_a_max_length_below_its_eos():
+    with pytest.raises(ValueError, match="max_length"):
+        build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=0, append_eos=True)
+    build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=0, append_eos=True, truncate=False)
+
+
 def test_text_batch_processor_writes_no_row_for_a_batch_without_the_text_field():
     """A missing ``text_field`` leaves every row out, so the bake's empty-split refusal names the field."""
     process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, text_field="body")

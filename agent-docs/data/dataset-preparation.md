@@ -291,7 +291,9 @@ Under `--tokenizer_backend hf`, a batch the library fast tokenizer would encode 
 gigatoken's encoder instead, where the package is installed (the images install it) and gives the ids of the
 tokenizer's own call on every equivalence probe and on every added token inside a word, the probes encoded alone and
 as one batch (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once
-before the map, so forked workers inherit it, and each worker encodes single-threaded.
+before the map, so forked workers inherit it, and each worker encodes single-threaded. It returns each text's id count
+and all the ids as two arrays read from gigatoken's buffers in place, and the map cuts, ends and writes the rows on
+those arrays, so no id gigatoken gives becomes a Python object.
 
 The HF encode stays where the two could part:
 
@@ -320,7 +322,7 @@ cached tokenizers it accepts, Inkling 2, gpt-oss, Mistral, Nemotron, GLM and LFM
 o200k split regexes and `Replace`, `Prepend` and `Strip` agree with the tokenizers library's on every code point
 Unicode 15.0 assigns.
 
-On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 1.8 s through gigatoken and in 8.3 s with the HF encode (the reference kit's map stage).
+On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 0.7 s through gigatoken and in 8.3 s with the HF encode (the reference kit's map stage).
 
 The filter dropping rejected rows in the other bakes (`coordinated_drop_rejected_rows`) checks a token-id column on its
 Arrow buffers, a batch at a time (`valid_token_row_mask`), and keeps the rows `is_valid_example` keeps. A column of

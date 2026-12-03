@@ -220,6 +220,59 @@ def _batch_encoding(tokenizer: PreTrainedTokenizer) -> str:
     return "call"
 
 
+def _flat_ids(encoded: list[list[int]]) -> tuple[np.ndarray, np.ndarray]:
+    """Each encoding's id count and all their ids in order, from one id list per text. Raises where the tokenizer gave
+    None for a text or an id, which Arrow would read as no row or a null id."""
+    ids = pa.array(encoded, type=pa.list_(pa.int64()))
+    if ids.null_count or ids.values.null_count:
+        raise ValueError(
+            "The tokenizer gave None for a text or a token id in a text map batch: its encode must return a list of "
+            "int ids for every text."
+        )
+    return np.diff(ids.offsets.to_numpy()), ids.values.to_numpy()
+
+
+def _build_rows_table(lengths: np.ndarray, ids: np.ndarray, cap: int | None, eos: list[int]) -> pa.Table:
+    """The token rows of encodings given as their id counts and all their ids in order: each cut to its first ``cap``
+    ids, then ``eos`` appended, and one left with no id writes no row. Arrow columns at the widths datasets' writer
+    gives them: int32 ids, and an int8 all-ones mask. Raises on an id, or an EOS id, int32 cannot hold."""
+    int32 = np.iinfo(np.int32)
+    outside = [
+        int(token)
+        for token in (*((ids.min(), ids.max()) if ids.size else ()), *eos)
+        if not int32.min <= token <= int32.max
+    ]
+    if outside:
+        raise ValueError(
+            f"The text map writes token ids as int32, and the tokenizer gave id {outside[0]}, which int32 cannot "
+            "hold: a vocabulary past 2**31 needs the input_ids column _build_rows_table writes widened to int64."
+        )
+    # One width before the cut and the EOS insert, whichever encoder gave the ids.
+    ids = ids.astype(np.int32)
+    lengths = lengths.astype(np.int64)
+    if cap is not None and lengths.size and lengths.max() > cap:
+        kept = np.minimum(lengths, cap)
+        position = np.arange(ids.size) - np.repeat(np.cumsum(lengths) - lengths, lengths)
+        ids = ids[position < np.repeat(kept, lengths)]
+        lengths = kept
+    if eos:
+        ids = np.insert(
+            ids, np.repeat(np.cumsum(lengths), len(eos)), np.tile(np.array(eos, dtype=np.int32), lengths.size)
+        )
+        lengths = lengths + len(eos)
+    # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.
+    lengths = lengths[lengths > 0]
+    offsets = np.zeros(lengths.size + 1, dtype=np.int32)
+    np.cumsum(lengths, out=offsets[1:])
+    offsets = pa.array(offsets)
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(offsets, pa.array(ids)),
+            "attention_mask": pa.ListArray.from_arrays(offsets, pa.array(np.ones(ids.size, np.int8))),
+        }
+    )
+
+
 def _process_text_batch(
     batch: dict[str, list],
     *,
@@ -234,26 +287,17 @@ def _process_text_batch(
     column = batch.get(text_field)
     texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
     encoding = _batch_encoding(tokenizer)
+    if texts and encoding == "backend" and text_encoder is not None and text_encoder.is_built_for(tokenizer):
+        return _build_rows_table(*text_encoder(texts), cap, eos)
     if not texts:
         encoded = []
-    elif encoding == "backend" and text_encoder is not None and text_encoder.is_built_for(tokenizer):
-        encoded = text_encoder(texts)
     elif encoding == "backend":
         encoded = _encode_in_backend(tokenizer, texts)
     elif encoding == "call":
         encoded = _encode(tokenizer, texts)
     else:
         encoded = [_encode(tokenizer, text) for text in texts]
-    # A text the tokenizer reads as nothing (whitespace, characters its normalizer strips) writes no row either.
-    input_ids = [ids for ids in (ids[:cap] + eos for ids in encoded) if ids]
-    offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
-    np.cumsum([len(ids) for ids in input_ids], out=offsets[1:])
-    return pa.table(
-        {
-            "input_ids": pa.array(input_ids, type=pa.list_(pa.int32())),
-            "attention_mask": pa.ListArray.from_arrays(pa.array(offsets), pa.array(np.ones(offsets[-1], np.int8))),
-        }
-    )
+    return _build_rows_table(*_flat_ids(encoded), cap, eos)
 
 
 def build_text_batch_processor(
@@ -266,11 +310,17 @@ def build_text_batch_processor(
     """Batched map (``batched=True``) of raw-text (pretraining) documents to token rows: one row per document holding
     text, ending in an EOS so packing keeps boundaries. A batch is encoded as :func:`_batch_encoding` picks, the backend
     path through gigatoken where :func:`build_gigatoken_text_encoder` gives an encoder, and returns as an Arrow table at
-    the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from the row lengths).
+    the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from the row lengths), built
+    from flat id arrays rather than a list per row.
     ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = max_length - len(eos) if truncate else None
+    if cap is not None and cap < 0:
+        raise ValueError(
+            f"The text map cuts each document to max_length ({max_length}) less the {len(eos)} EOS id it appends, which "
+            f"leaves no room: set max_length to the run's token budget, at least {len(eos)}."
+        )
     encoding = _batch_encoding(tokenizer)
     # Built here, once: forked map workers inherit it.
     text_encoder = build_gigatoken_text_encoder(tokenizer) if encoding == "backend" else None
