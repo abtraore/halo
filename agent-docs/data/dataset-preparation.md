@@ -312,7 +312,7 @@ The HF encode stays where the two could part:
   itself changed after the processor was built. A model replaced in place by one of the same type, size and options is
   not seen.
 - For one text: it holds a code point Python's Unicode database (15.0) leaves unassigned. gigatoken's regex classes
-  the letters, marks and digits of Unicode 16.0 and 17.0, which the tokenizers library's does not, so a contraction or a
+  the letters, marks and digits of Unicode 17.0, where the tokenizers library's stops at 16.0, so a contraction or a
   digit group next to one splits otherwise.
 
 The ids are checked on the probes only: on 22,000 random and FineWeb texts each, gigatoken gave the HF ids on all 18

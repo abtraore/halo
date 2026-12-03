@@ -336,6 +336,24 @@ def test_no_text_encoder_where_gigatoken_differs_on_a_probe(monkeypatch, corrupt
     assert tb.build_gigatoken_text_encoder(_tokenizer()) is None
 
 
+def test_an_added_token_newer_than_python_unicode_is_still_probed_on_gigatoken(monkeypatch):
+    """The encoder routes a text holding a code point Python's Unicode database leaves unassigned to the tokenizer, so a
+    probe read through it would never reach gigatoken on such an added token."""
+    added = "<\u088f>"
+    monkeypatch.setattr(
+        tb,
+        "gigatoken",
+        _FakeGigatoken(
+            corrupt_batch=lambda texts, ids: [
+                row[:-1] if f"x{added}y" in text else row for text, row in zip(texts, ids, strict=True)
+            ]
+        ),
+    )
+    tokenizer = _tokenizer()
+    tokenizer.add_tokens([added])
+    assert tb.build_gigatoken_text_encoder(tokenizer) is None
+
+
 @pytest.mark.parametrize(
     ("change", "reason"),
     [

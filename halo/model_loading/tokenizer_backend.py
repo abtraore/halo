@@ -131,8 +131,8 @@ def _encoding_state(tokenizer: PreTrainedTokenizerFast) -> tuple | None:
 
 def _has_unassigned_code_point(text: str) -> bool:
     """Whether ``text`` holds a code point Python's Unicode database (15.0 on Python 3.12) leaves unassigned. gigatoken's
-    regex classes the letters, marks and digits Unicode 16.0 and 17.0 added, where the tokenizers library's does not,
-    so a contraction or a digit group next to one splits otherwise. Looks only at the non-ASCII characters."""
+    regex classes the letters, marks and digits Unicode 17.0 added, where the tokenizers library's stops at 16.0, so a
+    contraction or a digit group next to one splits otherwise. Looks only at the non-ASCII characters."""
     if text.isascii():
         return False
     rest = text.encode("utf-8", "surrogatepass").translate(None, _ASCII_BYTES).decode("utf-8", "surrogatepass")
@@ -303,12 +303,18 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
 
 
 def _is_faithful_on_probes(encoder: GigatokenTextEncoder, tokenizer: PreTrainedTokenizerFast) -> bool:
-    """Whether ``encoder`` gives ``tokenizer(text, add_special_tokens=False)``'s ids on every equivalence probe and on
-    every added token inside a word, the probes encoded as one batch and one by one."""
+    """Whether ``encoder``'s gigatoken gives ``tokenizer(text, add_special_tokens=False)``'s ids on every equivalence
+    probe and on every added token inside a word, the probes encoded as one batch and one by one. Read past the
+    encoder's routing, which would send the whole added-token probe to the tokenizer for one added token holding a code
+    point newer than Python's Unicode database."""
     added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
     probes = [*_equivalence_probes(tokenizer), "".join(f"x{token}y {token}\n" for token in added)]
     expected = tokenizer(probes, add_special_tokens=False)["input_ids"]
-    return encoder(probes) == expected and [encoder([text])[0] for text in probes] == expected
+    fast = encoder._encoder
+    return (
+        fast.encode_batch_list(probes, parallel=False) == expected
+        and [fast.encode_batch_list([text], parallel=False)[0] for text in probes] == expected
+    )
 
 
 def build_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> GigatokenTextEncoder | None:
