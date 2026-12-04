@@ -235,6 +235,22 @@ def _map_with_columns_by_split(
     )
 
 
+def _resolve_cache_file_name(
+    operation: str,
+    fn: Callable,
+    dataset: Dataset | DatasetDict,
+    desc: str | None,
+    kwargs: dict,
+    cache_key_extras: dict | None,
+) -> str:
+    """:func:`map_cache_file_name`, or inside :func:`scratch_dataset_maps`, whose files one process writes and no later
+    run reads, a name for the call alone: the content key would serialize the whole state of each tokenizer ``fn``
+    captures for a file nobody looks up."""
+    if _scratch_cache_dir is None:
+        return map_cache_file_name(operation, fn, dataset, desc, kwargs, cache_key_extras=cache_key_extras)
+    return f"cache-{uuid.uuid4().hex}.arrow"
+
+
 def _cached_map_or_filter(
     operation: str,
     dataset: Dataset | DatasetDict,
@@ -256,7 +272,7 @@ def _cached_map_or_filter(
             f"op's own num_proc parameter."
         )
     reject_self_capturing_fn(fn, num_proc, operation_name)
-    cache_file_name = map_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras=cache_key_extras)
+    cache_file_name = _resolve_cache_file_name(operation, fn, dataset, desc, op_kwargs, cache_key_extras)
     # Wrapped after the naming, which reads the bare callable's source and closure. A coroutine function stays bare:
     # datasets' map and filter pick their async path off the callable they are handed.
     if _maps_in_workers(num_proc) and not inspect.iscoroutinefunction(fn):
@@ -286,8 +302,8 @@ def coordinated_map(
     cache_key_extras: dict | None = None,
     **map_kwargs,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: a deterministically-cached ``dataset.map``; ``cache_key_extras`` keys the output-affecting tunables
-    the function's source and closure do not show."""
+    """COLLECTIVE: a ``dataset.map`` cached deterministically outside :func:`scratch_dataset_maps`;
+    ``cache_key_extras`` keys the output-affecting tunables the function's source and closure do not show."""
     return _cached_map_or_filter("map", dataset, map_fn, desc, num_proc, map_kwargs, cache_key_extras)
 
 
@@ -298,7 +314,7 @@ def coordinated_filter(
     num_proc: int = DATASET_NUM_PROC,
     **filter_kwargs,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: a deterministically-cached ``dataset.filter``."""
+    """COLLECTIVE: a ``dataset.filter`` cached deterministically outside :func:`scratch_dataset_maps`."""
     return _cached_map_or_filter("filter", dataset, filter_fn, desc, num_proc, filter_kwargs)
 
 
@@ -574,7 +590,8 @@ def coordinated_dataset_operation(
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
     sit in the process-lifetime ``$TMPDIR/hf_datasets-*`` (``datasets`` has no setting, so its module-level holder is
-    swapped). For work no later run re-reads, done by one process: other ranks would key elsewhere."""
+    swapped), and a coordinated one to a file named for its call alone. For work no later run re-reads, done by one
+    process: other ranks would key elsewhere."""
     global _scratch_cache_dir
     caching = datasets.is_caching_enabled()
     held_temp_dir, held_cache_dir = hf_fingerprint._TEMP_DIR_FOR_TEMP_CACHE_FILES, _scratch_cache_dir
@@ -700,8 +717,8 @@ def coordinated_balanced_map(
     workers taking runs of rows of about equal total ``row_costs`` where datasets would give each an equal row count, so
     no worker waits on a heavy one. ``map_fn`` sees the ``columns`` it reads, about a default batch of rows per call, and
     the rows and their format come back as the plain map gives them. For a ``map_fn`` whose rows depend on their own
-    input rows alone, as its batches are cut where the runs fall. Its cache name holds the run size and ``columns``, so
-    it never completes the shards of a plain map."""
+    input rows alone, as its batches are cut where the runs fall. Outside :func:`scratch_dataset_maps` its cache name
+    holds the run size and ``columns``, so it never completes the shards of a plain map."""
     map_kwargs = {"batched": True, "remove_columns": list(dataset.column_names)}
     cache_key_extras = {"balanced_run_rows": _BALANCED_RUN_ROWS, "columns": list(columns)}
     if not _maps_in_workers(num_proc) or not len(dataset):
@@ -716,7 +733,7 @@ def coordinated_balanced_map(
         )
     operation_name = f"map operation ({desc})"
     reject_self_capturing_fn(map_fn, num_proc, operation_name)
-    cache_file_name = map_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras=cache_key_extras)
+    cache_file_name = _resolve_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras)
     runs = _balanced_runs(costs, _BALANCED_RUN_ROWS, _MAP_BATCH_ROWS)
     num_proc = max(1, min(num_proc, len(runs)))  # no idle worker, and no datasets warning about one
     run_map = _ShippedOnceCallable(

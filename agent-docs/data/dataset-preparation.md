@@ -290,8 +290,12 @@ all of its result raises a `RuntimeError` naming its exit code.
 Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
-output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
-width of `input_ids` (`int32`).
+output first removes the copies a killed bake left there. Since no later run reads them, each map's file is named for
+its call (`scratch_dataset_maps`), not by the content key a training run's map takes, which serializes the tokenizer's
+whole state: 0.15 s for Inkling 2's, at each map that captures it. A map in workers also hands that name to the
+fingerprint `datasets` saves with the baked dataset, so the fingerprint, and with it the cache keys of a training run's
+maps over the dataset, differ from one bake to the next while the rows do not. Completion-only labels are stored at the
+integer width of `input_ids` (`int32`).
 
 A map's callable is shipped once per map, not per worker task (`_ShippedOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat

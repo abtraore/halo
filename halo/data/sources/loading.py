@@ -281,8 +281,8 @@ def _load_dataset_from_path(
 
 
 def _content_signature(dataset: DatasetDict) -> str:
-    """Content-derived until a coordinated map diverges it per rank, so a re-push with identical shapes still changes
-    the forced cache keys."""
+    """Changes whenever the content does, until a coordinated map diverges it per rank, so a re-push with identical
+    shapes still changes the forced cache keys."""
     return ",".join(f"{name}:{dataset[name]._fingerprint}" for name in sorted(dataset))
 
 

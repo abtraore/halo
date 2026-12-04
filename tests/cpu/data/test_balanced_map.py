@@ -1,14 +1,22 @@
 #!/usr/bin/env python
 """A balanced coordinated map cuts the rows into runs of about equal cost, which datasets deals out to the workers in
-equal counts, and writes the rows the plain batched map writes, in order, at any worker count and on a resume."""
+equal counts, and writes the rows the plain batched map writes, in order, at any worker count and on a resume. Inside
+the scratch scope, coordinated maps name their files without reading a captured tokenizer's state."""
 
 import numpy as np
 import pyarrow as pa
 import pytest
 from datasets import Dataset
 
-from halo.data.pipeline.coordinated_map import _balanced_runs, coordinated_balanced_map, coordinated_map
+from halo.data.pipeline import map_cache_key
+from halo.data.pipeline.coordinated_map import (
+    _balanced_runs,
+    coordinated_balanced_map,
+    coordinated_map,
+    scratch_dataset_maps,
+)
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR
+from tests.common.tiny_models import word_level_tokenizer
 
 _WORKERS = 4
 
@@ -181,6 +189,36 @@ def test_row_costs_that_do_not_fit_the_rows_are_refused(monkeypatch, tmp_path, c
         coordinated_balanced_map(
             Dataset.from_dict({"text": ["a"] * 10}), _lengths, costs, ["text"], desc="c", num_proc=2
         )
+
+
+def test_maps_in_the_scratch_scope_name_their_files_without_the_content_key(monkeypatch, tmp_path):
+    """No later run reads the scope's files, so their names skip the content key, which serializes the tokenizer, and
+    each map still reads only the file it wrote: datasets loads one already there under its name."""
+    read = []
+    content_signature = map_cache_key._tokenizer_content_sig
+    monkeypatch.setattr(
+        map_cache_key, "_tokenizer_content_sig", lambda val: read.append(val) or content_signature(val)
+    )
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tokenizer = word_level_tokenizer(["w"])
+    dataset = _skewed_texts()
+
+    def words(batch):
+        return {"words": [len(tokenizer(text)["input_ids"]) for text in batch["text"]]}
+
+    def letters(batch):
+        return {"letters": [len(text) for text in batch["text"]]}
+
+    with scratch_dataset_maps(str(tmp_path / "scratch")):
+        balanced = coordinated_balanced_map(dataset, words, _costs(dataset), ["text"], "words", num_proc=_WORKERS)
+        plain = coordinated_map(dataset, words, batched=True, num_proc=1)
+        other = coordinated_map(dataset, letters, batched=True, num_proc=1)
+    assert not read
+    assert balanced["words"] == plain["words"] == [len(text.split()) for text in dataset["text"]]
+    assert other.column_names == [*dataset.column_names, "letters"], "a map in the scope read another map's file"
+    assert other["letters"] == [len(text) for text in dataset["text"]]
+    coordinated_map(dataset, words, batched=True, num_proc=1)
+    assert read == [tokenizer], "outside the scope a map's name holds the tokenizer's content"
 
 
 if __name__ == "__main__":
