@@ -297,6 +297,23 @@ fingerprint `datasets` saves with the baked dataset, so the fingerprint, and wit
 maps over the dataset, differ from one bake to the next while the rows do not. Completion-only labels are stored at the
 integer width of `input_ids` (`int32`).
 
+A save inside `scratch_dataset_maps` hard-links each split that one scratch file holds whole instead of copying it
+(`patch_datasets_save_link`), so the split takes no disk beside the scratch copies. That covers the baked dataset's
+save here and the published result of `coordinated_dataset_transform` in training. Whole means every row of the file in
+order, under the features its metadata names. A map in workers writes one file per worker, so the save copies its
+split. It also copies a split with an indices mapping (a filter, for one), and one that leaves out or reorders some of
+its file's rows or columns. A split whose features hold files to embed (`Image`, `Audio`) copies with their bytes. A
+split past `datasets`' 500 MB shard size saves in parts, which it copies, and every split of a local output on another
+filesystem or mount than `HF_DATASETS_CACHE` copies too. So does a save with `num_proc`, whose spawned workers write
+with the `datasets` writer. The reference kit's text bake packs in one process and saves its 366 MB packed split in
+0.004 s instead of 0.068 s. Its scratch directory then takes 0.02 s to remove instead of 0.03 s.
+
+A linked split keeps the map's record batches, and its metadata the map's fingerprint. It loads with the rows, features
+and fingerprint of a copy, but its file's bytes differ from a copy's and from one bake to the next. The dataset a link
+saved may still read from the linked file, and `datasets`' writer writes into the file it replaces, in the process or
+in a worker its save spawns. So every later save in the process first gives each file a link made in its directory a
+copy of its own: whatever the save then writes, or refuses to, leaves that dataset as it was.
+
 A map's callable is shipped once per map, not per worker task (`_ShippedOnceCallable`,
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.

@@ -24,10 +24,12 @@ import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict, Features, load_from_disk
 from datasets import arrow_dataset as hf_arrow_dataset
 from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
+from datasets.features.features import require_storage_embed
+from datasets.table import MemoryMappedTable
 from datasets.utils import py_utils as hf_py_utils
 from fsspec.core import url_to_fs
 from fsspec.implementations.local import LocalFileSystem
@@ -77,6 +79,10 @@ _scratch_cache_dir: str | None = None
 _live_map_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 # How many :func:`_parent_objects_frozen` blocks are open: only the outermost one unfreezes.
 _frozen_depth = 0
+# Each file a save of this process linked (:func:`patch_datasets_save_link`), as :func:`_file_identity` names it: the
+# storage of a dataset that may still be live, and once its block has removed its directory the linked file is its only
+# name.
+_linked_files: set[tuple[int, int]] = set()
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -605,6 +611,130 @@ def patch_datasets_result_wait() -> None:
     hf_arrow_dataset.iflatmap_unordered = _read_until_every_job_returns
 
 
+def _find_whole_scratch_file(shard: Dataset) -> str | None:
+    """The Arrow file of the active :func:`scratch_dataset_maps` directory that holds ``shard`` as datasets' save would
+    write it: every row of the file in order, the file's metadata naming the dataset's features, none of them a file
+    the save would embed."""
+    table = shard.data
+    if (
+        shard._indices is not None
+        or not isinstance(table, MemoryMappedTable)
+        # Replays that keep the file's rows and column types; one that slices rows off leaves the table shorter.
+        or any(name not in ("slice", "replace_schema_metadata") for name, _, _ in table.replays)
+        # A slice that starts past the first row leaves rows out: a split saved in parts reads its file for the first
+        # part alone.
+        or any(arguments[0] for name, arguments, _ in table.replays if name == "slice")
+        or require_storage_embed(shard.features)
+    ):
+        return None
+    path, scratch = os.path.realpath(table.path), os.path.realpath(_scratch_cache_dir)
+    if os.path.commonpath([path, scratch]) != scratch:
+        return None
+    try:
+        source = pa.memory_map(path)
+    except FileNotFoundError:  # removed under the dataset, whose rows the copy reads from its mapping
+        return None
+    with source:
+        reader = pa.ipc.open_stream(source)
+        rows, features = sum(batch.num_rows for batch in reader), Features.from_arrow_schema(reader.schema)
+    return path if rows == table.num_rows and features == shard.features else None
+
+
+def _file_identity(status: os.stat_result) -> tuple[int, int]:
+    """A file's device and inode, which each of its names shares and which nothing but its removal changes: a touch, a
+    rename or a link leaves them. A later file given a removed linked file's inode number matches as well, and gets a
+    copy it does not need."""
+    return status.st_dev, status.st_ino
+
+
+def _unshare_linked_files(dataset_path, storage_options: dict | None) -> None:
+    """Replace each file of ``dataset_path`` that a save of this process linked with a copy of its own, before a save
+    there: datasets' writer, in this process or in a worker the save spawns, writes into the file it replaces, and a
+    linked file is the storage of a dataset that may still be live. The save then finds the files datasets' own would,
+    and whatever it writes, or refuses to, leaves that dataset as it was."""
+    fs, local_path = url_to_fs(dataset_path, **(storage_options or {}))
+    directory = os.path.realpath(local_path)
+    if not isinstance(fs, LocalFileSystem) or not os.path.isdir(directory):
+        return
+    with os.scandir(directory) as entries:
+        linked = [
+            entry.path
+            for entry in entries
+            if entry.is_file(follow_symlinks=False)
+            and _file_identity(entry.stat(follow_symlinks=False)) in _linked_files
+        ]
+    for path in linked:
+        unshared = f"{path}.unshared-{uuid.uuid4().hex}"
+        try:
+            shutil.copy2(path, unshared)
+            os.replace(unshared, path)
+        except OSError as error:
+            raise OSError(
+                error.errno,
+                f"Cannot give {path} a copy of its own before a save writes into its directory ({error}). An earlier "
+                "save of this process hard-linked it to a file that a live dataset reads from, so a write into it "
+                "would change that dataset. Make the directory writable, or save into another one.",
+            ) from error
+        finally:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(unshared)
+
+
+def patch_datasets_save_link() -> None:
+    """Make datasets' ``save_to_disk`` inside :func:`scratch_dataset_maps` hard-link the block's file that holds a
+    shard whole (:func:`_find_whole_scratch_file`) instead of copying it, when the save lands on the block's
+    filesystem and mount: once the block removes its directory, the saved file is that file's only name. A split past
+    datasets' shard size, 500 MB by default, saves in parts and copies them, and so does a save whose workers datasets
+    spawns. Every save of the process, in a block or after it, first gives each file a link made in its directory a
+    copy of its own (:func:`_unshare_linked_files`)."""
+    save, save_shard = Dataset.save_to_disk, Dataset._save_to_disk_single
+    if getattr(save, "_halo_save_link", False):
+        return
+    save_signature = inspect.signature(save)
+    if not {"dataset_path", "storage_options"} <= save_signature.parameters.keys():
+        raise RuntimeError(
+            "datasets' save_to_disk no longer takes dataset_path and storage_options, so patch_datasets_save_link "
+            "cannot copy the files a link made before a save writes into them; find where save_to_disk names its "
+            "directory now and copy them there."
+        )
+    if list(inspect.signature(save_shard).parameters) != ["job_id", "shard", "fpath", "storage_options"]:
+        raise RuntimeError(
+            "datasets' save_to_disk no longer writes each shard through _save_to_disk_single(job_id, shard, fpath, "
+            "storage_options), so patch_datasets_save_link cannot link a scratch file in place of its copy; find "
+            "where save_to_disk writes a shard's file now and link the whole file there."
+        )
+
+    @functools.wraps(save)
+    def unsharing_linked_files_first(self, *args, **kwargs):
+        if _linked_files:
+            arguments = save_signature.bind(self, *args, **kwargs).arguments
+            _unshare_linked_files(arguments["dataset_path"], arguments.get("storage_options"))
+        return save(self, *args, **kwargs)
+
+    @functools.wraps(save_shard)
+    def linking_a_whole_scratch_file(job_id, shard, fpath, storage_options):
+        if _scratch_cache_dir is not None:
+            fs, local_path = url_to_fs(fpath, **(storage_options or {}))
+            source = _find_whole_scratch_file(shard) if isinstance(fs, LocalFileSystem) else None
+            if source is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(local_path)  # os.link does not replace a file
+                try:
+                    os.link(source, local_path)
+                except OSError:  # another filesystem or mount, or one without hard links: the copy below
+                    pass
+                else:
+                    _linked_files.add(_file_identity(os.stat(local_path)))
+                    yield job_id, False, shard.num_rows
+                    yield job_id, True, (shard.num_rows, shard.data.nbytes)
+                    return
+        yield from save_shard(job_id, shard, fpath, storage_options)
+
+    unsharing_linked_files_first._halo_save_link = True
+    Dataset._save_to_disk_single = staticmethod(linking_a_whole_scratch_file)
+    Dataset.save_to_disk = unsharing_linked_files_first
+
+
 @contextlib.contextmanager
 def _parent_objects_frozen():
     """Every object alive on entry sits in gc's permanent generation until the outermost such block exits, where no
@@ -667,9 +797,11 @@ def coordinated_dataset_operation(
 def scratch_dataset_maps(staging_dir: str):
     """Every map inside the block writes under ``staging_dir``, removed on exit, including maps that would otherwise
     sit in the process-lifetime ``$TMPDIR/hf_datasets-*`` (``datasets`` has no setting, so its module-level holder is
-    swapped), and a coordinated one to a file named for its call alone. For work no later run re-reads, done by one
-    process: other ranks would key elsewhere."""
+    swapped), and a coordinated one to a file named for its call alone. A save of a dataset one of those files holds
+    whole links it (:func:`patch_datasets_save_link`). For work no later run re-reads, done by one process: other ranks
+    would key elsewhere."""
     global _scratch_cache_dir
+    patch_datasets_save_link()
     caching = datasets.is_caching_enabled()
     held_temp_dir, held_cache_dir = hf_fingerprint._TEMP_DIR_FOR_TEMP_CACHE_FILES, _scratch_cache_dir
     os.makedirs(staging_dir)
