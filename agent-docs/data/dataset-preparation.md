@@ -304,6 +304,14 @@ returns at once. The wait it saves depends on the disk: 0.25 to 0.46 s per worke
 bake on an ext4 disk 94% full, in its map and again in its pack. XFS writes nothing back for an empty file truncated
 again, so there the patch changes nothing.
 
+`datasets` learns that a parallel map's workers are done only when a read of their empty result queue times out, 50 ms
+after the last result. Every coordinated operation also installs `patch_datasets_result_wait`: on a pool that forks its
+workers, each job queues an end marker after its last result, whether it returns or raises, and the read stops at the
+last job's marker, which takes 0.05 s off each map and pack of the reference kit's text bake. A job's error raises once
+every job has returned, as a `RuntimeError` holding its traceback when the pool could not rebuild it in the parent, and
+a worker that dies raises at once. A pool that spawns its workers, as `save_to_disk` and `push_to_hub` with `num_proc`
+do, keeps the `datasets` reader: its workers would import Halo to read the marker.
+
 A coordinated operation that maps in workers freezes every object of its process (`gc.freeze`) until it returns, so a
 collection in a forked worker walks only the objects the worker made. A full collection there would walk all the
 objects it inherited and write to each one's header, copying every page they sit on. A worker forked while the parent's

@@ -9,10 +9,12 @@ import logging
 import os
 import shutil
 import stat
+import traceback
 import types
 import uuid
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from queue import Empty
 from typing import Any
 
 import datasets
@@ -21,8 +23,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import arrow_dataset as hf_arrow_dataset
 from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
+from datasets.utils import py_utils as hf_py_utils
 from fsspec.core import url_to_fs
 from fsspec.implementations.local import LocalFileSystem
 from multiprocess.reduction import ForkingPickler
@@ -56,6 +60,8 @@ logger = logging.getLogger(__name__)
 _MAP_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 # Rows per run of a balanced map: enough runs that equal-cost runs even out across any worker count.
 _BALANCED_RUN_ROWS = 64
+# How long a read of a parallel datasets operation's results waits on an empty queue before it checks its workers.
+_RESULT_POLL_S = 0.05
 
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
@@ -417,6 +423,95 @@ def patch_datasets_writer_reopen() -> None:
     ArrowWriter.__init__ = appending_to_an_empty_file
 
 
+class _JobReturned:
+    """What a job of :func:`_read_until_every_job_returns` queues after its last result, as it returns or raises."""
+
+
+def _queue_results(queue, func: Callable, kwargs: dict) -> None:
+    """A job of :func:`_read_until_every_job_returns`: queue each result of ``func(**kwargs)``, then a
+    :class:`_JobReturned`. An error the pool cannot rebuild in the parent raises as a ``RuntimeError`` holding its
+    traceback: rebuilding it would kill the pool's result handler, and the job would never be ready."""
+    try:
+        for result in func(**kwargs):
+            queue.put(result)
+    except Exception as error:
+        trace = traceback.format_exc()
+        try:
+            ForkingPickler.loads(ForkingPickler.dumps(error))
+        except Exception:
+            unrebuildable = RuntimeError(f"A worker's job raised an error that cannot cross processes:\n{trace}")
+        else:
+            unrebuildable = None
+        # The job's own error outranks a marker that cannot be queued; the reader then ends once every job is ready.
+        with contextlib.suppress(Exception):
+            queue.put(_JobReturned())
+        if unrebuildable is not None:
+            raise unrebuildable from None
+        raise
+    queue.put(_JobReturned())
+
+
+def _verify_no_worker_died(pool, workers: set[int]) -> None:
+    """Raise once ``pool`` has replaced one of its ``workers``: a dead worker's job never returns."""
+    if {process.pid for process in pool._pool} != workers:
+        raise RuntimeError(
+            "A worker process of a parallel datasets operation died before its job returned (killed, out of memory, "
+            "or crashed in native code). Run it with num_proc=1 (HALO_DATASET_NUM_PROC=1 for Halo's maps) to see the "
+            "error in this process, or with fewer workers if memory ran out."
+        )
+
+
+def _read_until_every_job_returns(pool, func: Callable, *, kwargs_iterable) -> Iterator:
+    """datasets' ``iflatmap_unordered``: every result of ``func`` over each kwargs, as the pool's workers queue them. On
+    a forked pool the reads end at the last job's :class:`_JobReturned`, not at a read of the empty queue timing out,
+    which ends them only when a marker is missing; a job's error raises once every job has returned, and a dead worker
+    raises at once. Any other pool keeps datasets' reader: its workers and its manager would import this module to
+    rebuild the marker, which costs far more than the wait it saves."""
+    if pool._ctx.get_start_method() != "fork":
+        yield from hf_py_utils.iflatmap_unordered(pool, func, kwargs_iterable=kwargs_iterable)
+        return
+    workers = {process.pid for process in pool._pool}
+    with pool._ctx.Manager() as manager:
+        queue = manager.Queue()
+        jobs = [pool.apply_async(_queue_results, (queue, func, kwargs)) for kwargs in kwargs_iterable]
+        pending = len(jobs)
+        while pending:
+            try:
+                result = queue.get(timeout=_RESULT_POLL_S)
+            except Empty:
+                # A job the pool never ran (its arguments failed to pickle) or whose marker failed to queue is ready.
+                if all(job.ready() for job in jobs) and queue.empty():
+                    break
+            else:
+                if isinstance(result, _JobReturned):
+                    pending -= 1
+                else:
+                    yield result
+            _verify_no_worker_died(pool, workers)
+        for job in jobs:
+            while not job.ready():  # a job queues its _JobReturned just before the pool learns that it returned
+                job.wait(_RESULT_POLL_S)
+                _verify_no_worker_died(pool, workers)
+            job.get()
+
+
+def patch_datasets_result_wait() -> None:
+    """Make datasets' parallel operations on a forked pool stop reading their workers' results once every job has
+    returned. datasets' own reader learns that only from a read of the empty queue timing out, 50 ms after the last
+    result of each one."""
+    reader = hf_arrow_dataset.iflatmap_unordered
+    if reader is _read_until_every_job_returns:
+        return
+    parameters = list(inspect.signature(reader).parameters)
+    if reader is not hf_py_utils.iflatmap_unordered or parameters != ["pool", "func", "kwargs_iterable"]:
+        raise RuntimeError(
+            "datasets' map no longer reads its workers through iflatmap_unordered(pool, func, *, kwargs_iterable), so "
+            "patch_datasets_result_wait cannot end its reads at the last job; find how Dataset.map collects its "
+            "workers' results now and stop reading once every job has returned."
+        )
+    hf_arrow_dataset.iflatmap_unordered = _read_until_every_job_returns
+
+
 @contextlib.contextmanager
 def _parent_objects_frozen():
     """Every object alive on entry sits in gc's permanent generation until the outermost such block exits, where no
@@ -444,6 +539,7 @@ def coordinated_dataset_operation(
     """COLLECTIVE: run a dataset op under :func:`run_load_rank_first` into ``cache_file_name``, which other ranks load.
     In a main-first block ``ensure_cache_dir``'s barrier would run on the main rank alone, skewing the store joins."""
     patch_datasets_writer_reopen()
+    patch_datasets_result_wait()
     cache_dir = ensure_cache_dir()
 
     # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
