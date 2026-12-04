@@ -381,16 +381,25 @@ The HF encode stays where the two could part:
 - gigatoken does not implement the tokenizer: it refuses a WordPiece model or a split pattern it has no fast path for.
 - The tokenizer has a setting gigatoken does not follow: an added token matched on whole words only (`single_word`) or
   on normalized text, `split_special_tokens`, BPE dropout, a `continuing_subword_prefix` or `end_of_word_suffix`, or a
-  custom Python normalizer or pre-tokenizer.
+  custom Python normalizer or pre-tokenizer. On a model with byte fallback, gigatoken's sentencepiece backend does not
+  read `ignore_merges`. For a character missing from the vocabulary it also keeps whichever of the character's byte
+  tokens exist, where the library needs them all and otherwise writes the unknown token, if it has one. Such a model
+  keeps the HF encode under `ignore_merges` or where it lacks a byte token a character can need.
 - Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`, and is not NFC alone. The tokenizers
   library's Unicode normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around
   108 combining marks of Unicode 10.0 to 15.0. Under NFC alone (the Qwen family), only a text not in NFC already keeps
   the HF encode; in a `Sequence`, a step before NFC can take a text out of NFC, so every text keeps it.
 - Its pre-tokenizer is none of the shapes gigatoken reads alike: regex `Split` steps isolating their matches followed by
   a `ByteLevel` with neither regex nor prefix space (the GPT-4 style), a `ByteLevel` alone with its regex and no prefix
-  space, or a `Metaspace` alone. gigatoken reads every `Split` as isolating and not inverted, a lone `ByteLevel` always
-  with its regex and one in a `Sequence` never, and keeps only the `Split` steps of a `Sequence`, so Gemma 4 (a space
-  `Split` merged with the previous piece) keeps the HF encode too.
+  space, a `Metaspace` alone, or Gemma 4's `Split` on the space. gigatoken reads every `Split` as isolating and not
+  inverted, a lone `ByteLevel` always with its regex and one in a `Sequence` never, and keeps only the `Split` steps of
+  a `Sequence`. Gemma 4 splits on the space, merged with the previous piece, after its lone `Replace` normalizer has
+  turned every space into `▁`. The tokenizers library normalizes before it pre-tokenizes, so that `Split` never matches.
+  gigatoken reads a model with byte fallback with its sentencepiece backend, which takes that `Split` for no
+  pre-tokenizer at all, refuses one on another character or with another behavior, and does not read `invert`. The text
+  encoder accepts the `Split` only on the space, merged with the previous piece and not inverted, behind one `Replace`
+  of the space by text without one, ahead of a model with byte fallback. gigatoken's other backend refuses Gemma 4's
+  vocabulary without byte fallback.
 - gigatoken encodes a probe otherwise, or Python's Unicode database is newer than 15.0.
 - For one batch: an added token, its flags, the normalizer, the pre-tokenizer, the model's options or the Rust backend
   itself changed after the processor was built. A model replaced in place by one of the same type, size and options is
@@ -408,7 +417,12 @@ GPT-2, cl100k and o200k split regexes and `Replace`, `Prepend` and `Strip` agree
 code point Unicode 15.0 assigns. Through the routing, the encoder gave the HF ids of all 17 cached Qwen tokenizers,
 Qwen2.5-VL to Qwen3.8, on 20,000 FineWeb-Edu rows and 20,000 random texts each, 7,671 of them in NFC. The library's NFC
 changed none of 1,552,862 random texts in NFC over every combining mark and canonical composite, 1,021,051 of which hold
-one of the 108 code points its tables lack.
+one of the 108 code points its tables lack. With Gemma 4's `Split` accepted, the encoder gave the HF ids of both cached
+Gemma 4 tokenizers on 20,000 FineWeb-Edu rows and 20,000 random texts of spaces, tabs, newlines and `▁` each. On Gemma 4
+26B-A4B it also gave them on 261,864 texts, one per vocabulary token other than the added and byte tokens, with `▁`
+written as a space. The same held on 44,096 texts built to cut a piece the library keeps whole. Among them are every
+vocabulary token holding `▁` past its first character, written with spaces, and space runs of up to 64. Others put
+random code points or added tokens between spaces, and two are a 1 MB text and a 100 KB word.
 
 On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 0.7 s through gigatoken and in 8.3 s with the HF encode (the reference kit's map stage).
 

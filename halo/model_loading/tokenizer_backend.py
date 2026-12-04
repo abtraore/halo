@@ -302,14 +302,38 @@ def _is_isolating_regex_split(part: dict[str, Any]) -> bool:
     )
 
 
-def _find_unverified_pre_tokenizer(pre_tokenizer: Any) -> str | None:
-    """``pre_tokenizer``'s kinds where it is none of the shapes gigatoken reads as the library does, or None: regex
-    Splits isolating their matches then a ByteLevel with neither regex nor prefix space, a ByteLevel alone with its
-    regex and no prefix space, or a Metaspace alone. gigatoken reads every Split as isolating and not inverted, a
-    ByteLevel alone always with its regex and one in a Sequence never, and keeps only the Split steps of a Sequence."""
-    if pre_tokenizer is None:
+def _is_idle_split(state: dict[str, Any], backend: Any) -> bool:
+    """Whether ``state``, ``backend``'s pre-tokenizer's, is Gemma 4's Split: on the space, merged with the previous
+    piece and not inverted, behind a normalizer that is one Replace of the space by text without one, ahead of a model
+    with byte fallback. The library normalizes before it pre-tokenizes, so this Split never matches. gigatoken reads a
+    model with byte fallback with its sentencepiece backend, which takes this Split for no pre-tokenizer at all, refuses
+    one on another character or with another behavior, and does not read ``invert``; its other backend refuses Gemma
+    4's vocabulary without byte fallback."""
+    if state["type"] != "Split" or backend.normalizer is None:
+        return False
+    replace = json.loads(backend.normalizer.__getstate__())
+    return (
+        state["pattern"] == {"String": " "}
+        and state["behavior"] == "MergedWithPrevious"
+        and not state["invert"]
+        and replace["type"] == "Replace"
+        and replace["pattern"] == {"String": " "}
+        and " " not in replace["content"]
+        and getattr(backend.model, "byte_fallback", False)
+    )
+
+
+def _find_unverified_pre_tokenizer(backend: Any) -> str | None:
+    """``backend``'s pre-tokenizer's kinds where it is none of the shapes gigatoken reads as the library does, or None:
+    regex Splits isolating their matches then a ByteLevel with neither regex nor prefix space, a ByteLevel alone with
+    its regex and no prefix space, a Metaspace alone, or Gemma 4's Split, which its normalizer leaves nothing to match
+    (:func:`_is_idle_split`). gigatoken reads every Split as isolating and not inverted, a ByteLevel alone always with
+    its regex and one in a Sequence never, and keeps only the Split steps of a Sequence."""
+    if backend.pre_tokenizer is None:
         return None
-    state = json.loads(pre_tokenizer.__getstate__())
+    state = json.loads(backend.pre_tokenizer.__getstate__())
+    if _is_idle_split(state, backend):
+        return None
     if state["type"] == "Sequence":
         *splits, last = state["pretokenizers"] or [state]
         if (
@@ -328,9 +352,23 @@ def _find_unverified_pre_tokenizer(pre_tokenizer: Any) -> str | None:
     return state["type"]
 
 
+def _lacks_a_fallback_byte(backend: Any) -> bool:
+    """Whether a character can reach ``backend``'s model and need a byte whose ``<0xHH>`` token its vocabulary lacks: a
+    byte past ASCII, or an ASCII one whose character is neither in the vocabulary nor an added token. The model falls
+    back on its own vocabulary only, and an added token is matched before the model."""
+    return any(
+        backend.model.token_to_id(f"<0x{byte:02X}>") is None
+        and (byte >= 0x80 or backend.token_to_id(chr(byte)) is None)
+        for byte in range(256)
+    )
+
+
 def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None:
     """Why gigatoken cannot give ``tokenizer``'s ids, whatever the probes show, or None: gigatoken matches every added
-    token whole, anywhere and on the raw text, takes every merge, and marks no word piece."""
+    token whole, anywhere and on the raw text, takes every merge, and marks no word piece. Its sentencepiece backend,
+    which reads a model with byte fallback, does not read ``ignore_merges``, and for a character missing from the
+    vocabulary keeps whichever of its byte tokens exist, where the library needs them all and otherwise writes the
+    unknown token, if it has one."""
     if tuple(int(part) for part in unicodedata.unidata_version.split(".")) > (15, 0, 0):
         return f"Python's Unicode database is {unicodedata.unidata_version}, newer than the tokenizers library's regex"
     if _encoding_state(tokenizer) is None:
@@ -340,7 +378,7 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
     normalizer = None if _is_lone_nfc(backend.normalizer) else _find_unverified_normalizer(backend.normalizer)
     if normalizer is not None:
         return f"its normalizer holds {normalizer}, which gigatoken was not checked against"
-    pre_tokenizer = _find_unverified_pre_tokenizer(backend.pre_tokenizer)
+    pre_tokenizer = _find_unverified_pre_tokenizer(backend)
     if pre_tokenizer is not None:
         return f"its pre-tokenizer {pre_tokenizer} is not one gigatoken reads alike"
     if tokenizer.split_special_tokens:
@@ -351,6 +389,10 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
         return "an added token is matched on the normalized text"
     if getattr(backend.model, "dropout", None):
         return "its BPE model skips merges at random (dropout)"
+    if getattr(backend.model, "byte_fallback", False) and getattr(backend.model, "ignore_merges", False):
+        return "its BPE model with byte fallback keeps a word its vocabulary holds whole (ignore_merges)"
+    if getattr(backend.model, "byte_fallback", False) and _lacks_a_fallback_byte(backend):
+        return "its BPE model with byte fallback lacks a byte token that a character can need"
     if getattr(backend.model, "continuing_subword_prefix", None) or getattr(backend.model, "end_of_word_suffix", None):
         return "its model marks word pieces (continuing_subword_prefix or end_of_word_suffix)"
     return None

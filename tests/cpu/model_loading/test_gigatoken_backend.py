@@ -31,7 +31,7 @@ from halo.model_loading.tokenizer_backend import (
     resolve_tokenizer_backend,
 )
 from halo.model_loading.tokenizer_setup import configure_run_tokenizer
-from tests.common.models import INKLING_SMALL, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
+from tests.common.models import GEMMA4_26B_A4B, INKLING_SMALL, PINNED_REVISIONS, QWEN2_5_VL_3B, QWEN3_0_6B
 from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import word_level_tokenizer
 from tests.common.tokenizers import load_cached_processor, load_cached_tokenizer
@@ -342,6 +342,27 @@ def _swap_word_ids(tokenizer, first, second):
     tokenizer.backend_tokenizer.model = WordLevel(vocab, unk_token="<unk>")
 
 
+def _set_gemma4_shape(
+    tokenizer,
+    *,
+    normalizer=None,
+    split=" ",
+    behavior="merged_with_previous",
+    invert=False,
+    missing_bytes=(),
+    **model_options,
+):
+    """Gemma 4's shape on ``tokenizer``, but for what the keywords change: a Replace of each space by U+2581 (else
+    ``normalizer``), a Split on the space merged with the previous piece, and a BPE model with byte fallback over the
+    characters of ``_TEXTS``, U+2581 and a token for each byte but ``missing_bytes``."""
+    pieces = sorted({character for text in [*_TEXTS, "\u2581"] for character in text})
+    pieces += [f"<0x{byte:02X}>" for byte in range(256) if byte not in missing_bytes]
+    vocab = {"<unk>": 0, "<eos>": 1, **{piece: index for index, piece in enumerate(pieces, start=2)}}
+    _set_backend(tokenizer, "normalizer", normalizers.Replace(" ", "\u2581") if normalizer is None else normalizer)
+    _set_backend(tokenizer, "pre_tokenizer", pre_tokenizers.Split(split, behavior, invert=invert))
+    _set_backend(tokenizer, "model", BPE(vocab, [], unk_token="<unk>", **{"byte_fallback": True, **model_options}))
+
+
 def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypatch):
     """Anti-vacuity for the refusals below: a faithful backend gives an encoder, and it encodes as the tokenizer."""
     monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
@@ -452,6 +473,77 @@ def test_an_added_token_newer_than_python_unicode_is_still_probed_on_gigatoken(m
             "Sequence[Split, ByteLevel]",
             id="split-not-isolating",
         ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, normalizer=normalizers.Replace(" ", "\u2581 ")),
+            "pre-tokenizer Split",
+            id="space-split-behind-a-replace-keeping-spaces",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, normalizer=normalizers.Replace("x", "\u2581")),
+            "pre-tokenizer Split",
+            id="space-split-behind-a-replace-of-another-character",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(
+                tokenizer,
+                normalizer=normalizers.Sequence([normalizers.Replace(" ", "\u2581"), normalizers.Replace("\t", " ")]),
+            ),
+            "pre-tokenizer Split",
+            id="space-split-behind-a-sequence-putting-spaces-back",
+        ),
+        pytest.param(
+            lambda tokenizer: (_set_gemma4_shape(tokenizer), _set_backend(tokenizer, "normalizer", None)),
+            "pre-tokenizer Split",
+            id="space-split-without-a-normalizer",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, split="x"),
+            "pre-tokenizer Split",
+            id="split-on-another-character",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, split="x", normalizer=normalizers.Replace("x", "\u2581")),
+            "pre-tokenizer Split",
+            id="idle-split-on-another-character",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, behavior="isolated"),
+            "pre-tokenizer Split",
+            id="idle-split-isolating",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, invert=True),
+            "pre-tokenizer Split",
+            id="inverted-space-split",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, byte_fallback=False),
+            "pre-tokenizer Split",
+            id="idle-split-without-byte-fallback",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, ignore_merges=True),
+            "ignore_merges",
+            id="byte-fallback-ignoring-merges",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, missing_bytes=(0xFF,)),
+            "lacks a byte token",
+            id="byte-fallback-lacking-a-byte-past-ascii",
+        ),
+        pytest.param(
+            lambda tokenizer: _set_gemma4_shape(tokenizer, missing_bytes=(0x51,)),
+            "lacks a byte token",
+            id="byte-fallback-lacking-an-ascii-character",
+        ),
+        pytest.param(
+            lambda tokenizer: (
+                _set_gemma4_shape(tokenizer, missing_bytes=(0x51,)),
+                tokenizer.add_tokens([AddedToken("<0x51>", normalized=False)]),
+            ),
+            "lacks a byte token",
+            id="byte-token-only-added",
+        ),
         pytest.param(lambda tokenizer: setattr(tokenizer, "split_special_tokens", True), "split_special", id="split"),
         pytest.param(
             lambda tokenizer: _set_backend(
@@ -494,6 +586,28 @@ def test_no_text_encoder_for_a_setting_gigatoken_does_not_follow(monkeypatch, ca
     with caplog.at_level("INFO", logger=tb.__name__):
         assert tb.build_gigatoken_text_encoder(tokenizer) is None
     assert reason in caplog.text
+
+
+@pytest.mark.parametrize("missing_bytes", [(), (0x61,)], ids=["every-byte-token", "a-piece-for-its-byte"])
+def test_a_split_its_normalizer_leaves_nothing_to_match_keeps_gigatoken(monkeypatch, missing_bytes):
+    """A Split on the space a Replace has already turned into U+2581 never matches: Gemma 4's shape, with byte
+    fallback, gets a text encoder. An ASCII character that is a token of its own needs no byte token."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    tokenizer = _tokenizer()
+    _set_gemma4_shape(tokenizer, missing_bytes=missing_bytes)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None
+    assert _rows(encoder(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
+
+
+def test_ignore_merges_without_byte_fallback_keeps_gigatoken(monkeypatch):
+    """gigatoken's byte-level backend reads ignore_merges, so a BPE model without byte fallback that sets it gets a text
+    encoder."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    tokenizer = _tokenizer()
+    vocab = {"<unk>": 0, "<eos>": 1, **{word: index for index, word in enumerate(_WORDS, start=2)}}
+    _set_backend(tokenizer, "model", BPE(vocab, [], unk_token="<unk>", ignore_merges=True))
+    assert tb.build_gigatoken_text_encoder(tokenizer) is not None
 
 
 def test_no_text_encoder_without_gigatoken_or_where_it_refuses_the_tokenizer(monkeypatch):
@@ -880,6 +994,16 @@ def test_the_real_warm_up_keeps_no_tokenizer_alive():
     del tokenizer
     gc.collect()
     assert dropped() is None
+
+
+def test_a_real_gemma4_tokenizer_gets_a_text_encoder():
+    """Gemma 4 splits on the space its normalizer has turned into U+2581, a Split that never matches."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(GEMMA4_26B_A4B)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None
+    texts = [*tb._PROBE_TEXTS, "two  spaces, a tab\tand\na newline", " lead and trail ", "\u2581 and \u2581\u2581x"]
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
 
 
 def test_a_real_nfc_tokenizer_sends_a_text_not_in_nfc_to_the_tokenizer():
