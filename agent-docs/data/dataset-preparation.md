@@ -275,6 +275,14 @@ A map's callable is shipped once per map, not per worker task (`_ShippedOnceCall
 `halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
 rows and 50 s as packed text.
 
+`datasets` makes each map worker's cache file with `NamedTemporaryFile` and hands its writer the name, and on ext4 the
+writer's `"wb"` open of that empty file counts as replacing it, so the file's close writes all its data back. Every
+coordinated operation first installs `patch_datasets_writer_reopen` (`halo/data/pipeline/coordinated_map.py`), under
+which the writer opens an existing empty local file for appending, the same bytes to the same file, and its close
+returns at once. The wait it saves depends on the disk: 0.25 to 0.46 s per worker of the reference kit's 16-worker text
+bake on an ext4 disk 94% full, in its map and again in its pack. XFS writes nothing back for an empty file truncated
+again, so there the patch changes nothing.
+
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
 `halo/data/pipeline/text_rows.py`), with the ids one call per document gives, and writes no row for a document with
 no text or none the tokenizer reads, so a text bake runs no filter after its map. Each batch returns as an Arrow table, its all-ones attention mask built

@@ -7,6 +7,7 @@ import inspect
 import logging
 import os
 import shutil
+import stat
 import types
 import uuid
 import weakref
@@ -20,6 +21,9 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
+from fsspec.core import url_to_fs
+from fsspec.implementations.local import LocalFileSystem
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -366,6 +370,50 @@ def run_load_rank_first(work: Callable[[], Any], operation_name: str) -> Any:
     return result
 
 
+def _is_empty_regular_file(path: str) -> bool:
+    try:
+        status = os.stat(path)
+    except OSError:  # a missing or unreadable path: the writer's own open creates it or reports why it cannot
+        return False
+    return stat.S_ISREG(status.st_mode) and status.st_size == 0
+
+
+def patch_datasets_writer_reopen() -> None:
+    """Make datasets' ``ArrowWriter`` open an existing empty local file at its path for appending instead of truncating
+    it, which writes the same bytes to the same file. Its map and index writers get the name of a cache file that
+    ``NamedTemporaryFile`` just created, and on ext4 a truncated file counts as replaced (``auto_da_alloc``): its close
+    then writes all its data back, which holds each map worker after its last batch."""
+    init = ArrowWriter.__init__
+    if getattr(init, "_halo_writer_reopen", False):
+        return
+    signature = inspect.signature(init)
+    if not {"path", "stream", "storage_options"} <= signature.parameters.keys():
+        raise RuntimeError(
+            "datasets' ArrowWriter no longer takes path, stream and storage_options, so patch_datasets_writer_reopen "
+            "cannot open its file for it; find where the writer opens its path now and open an empty file there "
+            "without truncating it."
+        )
+
+    @functools.wraps(init)
+    def appending_to_an_empty_file(self, *args, **kwargs) -> None:
+        bound = signature.bind(self, *args, **kwargs)
+        path = bound.arguments.get("path")
+        if path is None or bound.arguments.get("stream") is not None:
+            init(self, *args, **kwargs)
+            return
+        fs, local_path = url_to_fs(path, **(bound.arguments.get("storage_options") or {}))
+        if not isinstance(fs, LocalFileSystem) or not _is_empty_regular_file(local_path):
+            init(self, *args, **kwargs)
+            return
+        bound.arguments.update(path=None, stream=fs.open(local_path, "ab"))
+        init(*bound.args, **bound.kwargs)
+        # The state the writer's own open of a path sets, so that it closes this stream as its own.
+        self._fs, self._path, self._closable_stream = fs, local_path, True
+
+    appending_to_an_empty_file._halo_writer_reopen = True
+    ArrowWriter.__init__ = appending_to_an_empty_file
+
+
 def coordinated_dataset_operation(
     operation_fn: Callable,
     dataset: Dataset | DatasetDict,
@@ -375,6 +423,7 @@ def coordinated_dataset_operation(
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: run a dataset op under :func:`run_load_rank_first` into ``cache_file_name``, which other ranks load.
     In a main-first block ``ensure_cache_dir``'s barrier would run on the main rank alone, skewing the store joins."""
+    patch_datasets_writer_reopen()
     cache_dir = ensure_cache_dir()
 
     # A follower computes only on a per-rank key, when all the node's followers map at once, so each takes its share.
