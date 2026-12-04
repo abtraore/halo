@@ -17,7 +17,7 @@ from datasets import Dataset
 from trl.data_utils import _pack_bfd, pack_dataset
 
 from halo.data.pipeline import coordinated_map
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, _pack_bfd_by_lengths, coordinated_pack
+from halo.data.pipeline.coordinated_map import _TRL_PACKERS, _bfd_bins, _pack_bfd_by_lengths, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -134,8 +134,8 @@ def test_the_pack_is_trls_single_process_pack_at_any_worker_count(documents, tmp
 
 def _random_batch(rng: random.Random) -> tuple[pa.Table, int]:
     """A batch as datasets hands a map one, with a length to pack it to: a few rows or most of a full batch, rows
-    empty, null, tied and over the length, or now and then only empty and null ones, a second list column of another
-    width, plain or large lists, sliced out of a longer table in one chunk or two."""
+    empty, null, tied and over the length, or now and then only empty and null ones or only ones short of the length,
+    a second list column of another width, plain or large lists, sliced out of a longer table in one chunk or two."""
     seq_length = rng.choice([1, 2, 3, 5, 8, 16, 64])
     rows = coordinated_map._MAP_BATCH_ROWS if rng.random() < 0.1 else rng.randint(1, 60)
     lengths = [
@@ -144,6 +144,8 @@ def _random_batch(rng: random.Random) -> tuple[pa.Table, int]:
     ]
     if rng.random() < 0.05:
         lengths = [0] * rows
+    elif rng.random() < 0.3:  # no row fills a bin alone, so even the first bin waits on a free space
+        lengths = [min(length, seq_length - 1) for length in lengths]
     ids = [[rng.randint(0, 99) for _ in range(length)] for length in lengths]
     large = rng.random() < 0.3
     batch = pa.table(
@@ -169,9 +171,10 @@ def _random_batch(rng: random.Random) -> tuple[pa.Table, int]:
 def test_bfd_packs_trls_rows_from_the_row_lengths(overflow):
     """TRL's own packer gives the rows, bins, ``seq_lengths`` and types. Where a batch holds no non-empty row, TRL's
     take of no row raises, and the batch packs to no row."""
-    rng, without_rows = random.Random(0), 0
+    rng, without_rows, waiting = random.Random(0), 0, 0
     for case in range(300):
         batch, seq_length = _random_batch(rng)
+        waiting += 0 < max((len(row) for row in batch.column(0).to_pylist() if row), default=0) < seq_length
         packed = _pack_bfd_by_lengths(batch, seq_length, overflow)
         try:
             expected = _pack_bfd(batch, seq_length, overflow)
@@ -182,6 +185,13 @@ def test_bfd_packs_trls_rows_from_the_row_lengths(overflow):
         assert packed.schema == expected.schema, f"case {case}: {packed.schema} against TRL's {expected.schema}"
         assert packed.equals(expected), f"case {case}: {packed.to_pydict()} against TRL's {expected.to_pydict()}"
     assert 0 < without_rows < 300, "control: some batches, not all, must hold no non-empty row"
+    assert waiting, "control: some batches must hold no row that fills a bin alone"
+
+
+def test_bfd_refuses_an_item_longer_than_its_bins():
+    """An item past ``seq_length`` fits no bin, and a bin opened for it would hold more than ``seq_length``."""
+    with pytest.raises(ValueError, match="9 tokens is longer than seq_length=8"):
+        _bfd_bins(np.array([3, 9, 1]), 8)
 
 
 @pytest.mark.parametrize("overflow", ["truncate", "split"])

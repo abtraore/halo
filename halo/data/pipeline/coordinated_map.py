@@ -17,7 +17,6 @@ import traceback
 import types
 import uuid
 import weakref
-from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from queue import Empty
 from typing import Any
@@ -106,36 +105,38 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     return packed.append_column("seq_lengths", lengths)
 
 
-def _bfd_bins(lengths: list[int], seq_length: int) -> tuple[list[int], list[int], list[int]]:
+def _bfd_bins(lengths: np.ndarray, seq_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """TRL's best-fit-decreasing bins of items of ``lengths``, each at most ``seq_length``: longest first, ties in
-    order, each into the bin whose free space holds it most tightly, the oldest of those, or else into a new bin. The
-    items in bin order, then each bin's item count and total length. TRL searches a segment tree over every length in
-    Python; a bisection of the sorted spaces searches in C."""
-    spaces = [seq_length]  # each free space some bin has, ascending, and last a new bin's
-    bins_by_space: defaultdict[int, deque[int]] = defaultdict(deque)
-    members: list[list[int]] = []
-    totals: list[int] = []
-    for item in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
-        length = lengths[item]
+    order, each into the bin whose free space holds it most tightly, the first of those to reach that space, or else
+    into a new bin. The items in bin order, then each bin's item count and total length. TRL searches a segment tree
+    over every length in Python; a bisection of the sorted spaces searches in C, and the loop only notes each item's
+    bin. Raises ValueError on an item longer than ``seq_length``, which no bin holds."""
+    order = np.argsort(-lengths, kind="stable")
+    if order.size and lengths[order[0]] > seq_length:
+        raise ValueError(
+            f"An item of {lengths[order[0]]} tokens is longer than seq_length={seq_length}: truncate or split the rows "
+            "before binning them."
+        )
+    # Each bin with free space, by that space and then by when it reached it: the spaces ascending, and their bins.
+    spaces, bins = [], []
+    placed = []  # each item's bin, longest item first
+    opened = 0
+    for length in lengths[order].tolist():
         at = bisect.bisect_left(spaces, length)
-        space = spaces[at]
-        if space < seq_length:
-            bins = bins_by_space[space]
-            index = bins.popleft()
-            if not bins:
-                del spaces[at]
+        if at == len(spaces):
+            space, index = seq_length, opened
+            opened += 1
         else:
-            index = len(members)
-            members.append([])
-            totals.append(0)
-        members[index].append(item)
-        totals[index] += length
+            space, index = spaces.pop(at), bins.pop(at)
+        placed.append(index)
         space -= length
-        bins = bins_by_space[space]
-        bins.append(index)
-        if space and len(bins) == 1:  # the first bin with this space; a full bin takes no item
-            bisect.insort(spaces, space)
-    return [item for items in members for item in items], [len(items) for items in members], totals
+        if space:  # a full bin takes no item
+            at = bisect.bisect_right(spaces, space)
+            spaces.insert(at, space)
+            bins.insert(at, index)
+    placed = np.asarray(placed, dtype=np.int64)
+    totals = np.bincount(placed, weights=lengths[order]).astype(np.int64)  # every bin opens on an item
+    return order[np.argsort(placed, kind="stable")], np.bincount(placed), totals
 
 
 def _pack_bfd_by_lengths(examples: pa.Table, seq_length: int, on_seq_length_overflow: str) -> pa.Table:
@@ -160,8 +161,7 @@ def _pack_bfd_by_lengths(examples: pa.Table, seq_length: int, on_seq_length_over
         lengths = np.minimum(np.repeat(lengths, pieces) - piece * seq_length, seq_length)
     else:
         raise ValueError(f"Invalid on_seq_length_overflow {on_seq_length_overflow!r}: TRL's is 'truncate' or 'split'.")
-    order, counts, totals = _bfd_bins(lengths.tolist(), seq_length)
-    order = np.asarray(order, dtype=np.int64)
+    order, counts, totals = _bfd_bins(lengths, seq_length)
     starts, lengths = starts[order], lengths[order]
     offsets = np.cumsum([0, *totals])
     packed = []
