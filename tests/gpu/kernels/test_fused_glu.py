@@ -19,6 +19,7 @@ from halo.kernels.fused_glu import (
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
+    softcapped_silu_mul_eager,
 )
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
@@ -60,9 +61,14 @@ def test_standard_glu_matches_eager(combine, eager_fn, dtype, tol):
 
 PACKED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 PACKED_WIDTHS = (704, 2112, 5)
-# Bound 2.0 against inputs of scale 3 fires both clamps on every row.
-PACKED_CLAMPED = (GluCombine.clamped_silu(2.0), GluCombine.clamped_silu(2.0, clamp_activated=True))
-PACKED_CLAMPED_WIDTHS = (1536, 5)
+# Against inputs of scale 3, bound 2.0 fires both clamps on every row, and caps 1.5 and 2.5 bend both softcaps.
+PACKED_ASYMMETRIC = (
+    GluCombine.clamped_silu(2.0),
+    GluCombine.clamped_silu(2.0, clamp_activated=True),
+    GluCombine.softcapped_silu(1.5, 2.5),
+)
+# 1152, Inkling-2-Mini's expert width, ends in a partial column block.
+PACKED_ASYMMETRIC_WIDTHS = (1536, 1152, 5)
 
 
 def test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width):
@@ -84,9 +90,9 @@ def test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width)
             assert max_abs_rel_err(gate_up.grad, reference.grad) < tol
 
 
-def test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width):
-    """The packed clamped form runs the same kernel over ``[gate | up]`` read in place, so forward and gradient match
-    bit for bit; a stride off by ``M`` swaps gate and up, which the asymmetric clamps show."""
+def test_packed_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width):
+    """The packed form runs the same kernel over ``[gate | up]`` read in place, so forward and gradient match bit for
+    bit; a stride off by ``M`` swaps gate and up, which an asymmetric combine shows."""
     generator = torch.Generator(device="cuda").manual_seed(width)
     for n in (1, 333, 4099):
         base = torch.randn(n, 2 * width, generator=generator, device="cuda", dtype=dtype) * 3
@@ -214,6 +220,49 @@ def test_clamped_glu_subgradient_at_the_bound(variant):
         torch.testing.assert_close(got, want, rtol=0, atol=variant.bound_atol)
 
 
+# Inkling 2's caps, then caps that inputs of scale 3 bend hard and apart, so a swapped or a stale cap shows.
+SOFTCAPS = ((4.0, 25.0), (1.5, 2.5), (0.5, 0.3))
+# The release computes the terms in fp32: a kernel that rounds them to bf16 misses the bf16 bound in the gradients.
+SOFTCAPPED_DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 1e-2))
+
+
+def _check_softcapped(n, dtype, gate_softcap, up_softcap, tol):
+    generator = torch.Generator(device="cuda").manual_seed(n)
+    base_gate = torch.randn(n, DIM, generator=generator, device="cuda", dtype=dtype) * 3
+    base_up = torch.randn(n, DIM, generator=generator, device="cuda", dtype=dtype) * 3
+    fused = _fwd_bwd(
+        GluCombine.softcapped_silu(gate_softcap, up_softcap),
+        base_gate.clone().requires_grad_(True),
+        base_up.clone().requires_grad_(True),
+    )
+    eager = _fwd_bwd(
+        softcapped_silu_mul_eager,
+        base_gate.clone().requires_grad_(True),
+        base_up.clone().requires_grad_(True),
+        gate_softcap,
+        up_softcap,
+    )
+    rels = [max_abs_rel_err(got, want) for got, want in zip(fused, eager, strict=True)]
+    print(
+        f"  softcapped_silu n={n:6d} [{dtype}] caps={gate_softcap}/{up_softcap} "
+        f"rel fwd/dgate/dup = {[f'{r:.1e}' for r in rels]}"
+    )
+    assert all(rel < tol for rel in rels), f"softcapped_silu n={n} [{dtype}] caps={gate_softcap}/{up_softcap}: {rels}"
+
+
+def test_softcapped_glu_matches_eager_at_every_cap_in_one_process(dtype, tol):
+    """The caps are runtime arguments of one compilation: a cap kept from the previous call, or the two swapped, is
+    computed at the wrong value, and a cap made ``tl.constexpr`` compiles a binary per cap."""
+    kernels = (fused_glu._glu_fwd_kernel, fused_glu._glu_bwd_kernel)
+    compiled = None
+    for gate_softcap, up_softcap in SOFTCAPS:
+        for n in (1, 333, 4096):
+            _check_softcapped(n, dtype, gate_softcap, up_softcap, tol)
+        if compiled is None:
+            compiled = [_compiled_binaries(kernel) for kernel in kernels]
+    assert [_compiled_binaries(kernel) for kernel in kernels] == compiled, "a cap compiled a new binary"
+
+
 def test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants():
     """The two variants differ only in the ``UP_PLUS_ONE`` constexpr, so at ``alpha=1`` their outputs differ by exactly
     the activated gate. The tolerance absorbs the fp32 cancellation of two ~8x larger products (7e-6 in eager
@@ -236,6 +285,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT): clamped_silu_mul_eager(gate, up, LIMIT),
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
+        GluCombine.softcapped_silu(4.0, 25.0): softcapped_silu_mul_eager(gate, up, 4.0, 25.0),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -243,6 +293,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "clamped_silu",
         "silu_then_clamp",
         "gptoss",
+        "softcapped_silu",
     }
 
     def no_kernel(*_args):
@@ -308,13 +359,13 @@ def run(ctx) -> dict:
                     f"fused_gate_up_layouts_match_eager[{combine.name}-{dtype}-{width}]",
                     lambda: test_fused_gate_up_layouts_match_eager(combine, eager_fn, dtype, tol, width),
                 )
-    for combine in PACKED_CLAMPED:
+    for combine in PACKED_ASYMMETRIC:
         for dtype in (torch.float32, torch.bfloat16):
-            for width in PACKED_CLAMPED_WIDTHS:
+            for width in PACKED_ASYMMETRIC_WIDTHS:
                 record_check(
                     checks,
-                    f"packed_clamped_glu_is_bit_identical_to_the_separate_halves[{combine.name}-{dtype}-{width}]",
-                    lambda: test_packed_clamped_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width),
+                    f"packed_glu_is_bit_identical_to_the_separate_halves[{combine.name}-{dtype}-{width}]",
+                    lambda: test_packed_glu_is_bit_identical_to_the_separate_halves(combine, dtype, width),
                 )
     record_check(checks, "packed_glu_keeps_leading_dims", test_packed_glu_keeps_leading_dims)
     record_check(checks, "gptoss_fp32_matches_eager", test_gptoss_fp32_matches_eager)
@@ -337,6 +388,12 @@ def run(ctx) -> dict:
             checks,
             f"clamped_glu_subgradient_at_the_bound[{variant.name}]",
             lambda: test_clamped_glu_subgradient_at_the_bound(variant),
+        )
+    for dtype, tol in SOFTCAPPED_DTYPE_TOLS:
+        record_check(
+            checks,
+            f"softcapped_glu_matches_eager_at_every_cap_in_one_process[{dtype}]",
+            lambda: test_softcapped_glu_matches_eager_at_every_cap_in_one_process(dtype, tol),
         )
     record_check(
         checks,

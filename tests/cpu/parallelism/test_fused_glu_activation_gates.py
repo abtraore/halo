@@ -11,16 +11,22 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextExperts
+from transformers.models.inkling2.configuration_inkling2 import Inkling2TextConfig
+from transformers.models.inkling2.modeling_inkling2 import Inkling2SparseMoeBlock
+from transformers.models.inkling2_loop.configuration_inkling2_loop import Inkling2LoopTextConfig
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopSparseMoeBlock
 from transformers.models.mistral4.configuration_mistral4 import Mistral4Config
 from transformers.models.mistral4.modeling_mistral4 import Mistral4Experts
 
 from halo.distributed.expert_parallel.families.gemma4 import EPGemma4MoELayer
 from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
+from halo.distributed.expert_parallel.families.inkling2 import EPInkling2LoopMoELayer, EPInkling2MoELayer
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPSharedExpertsMoELayerBase
 from halo.kernels import fused_glu
 from halo.kernels.fused_glu import GluCombine, is_gelu_tanh_activation, is_silu_activation, resolve_fused_glu_mul
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.parallelism import single_process_ep_config
 
 E, K, H, M = 4, 2, 8, 16
@@ -107,6 +113,30 @@ def test_packed_combine_follows_the_latch(monkeypatch):
     layer._fused_glu_mul = lambda gate, up: chunked.append(gate.shape) or F.silu(gate) * up
     torch.testing.assert_close(layer._glu_combine_packed(gate_up), F.silu(gate_up[:, :M]) * gate_up[:, M:])
     assert len(packed) == 2 and chunked == [(7, M)]
+
+
+@pytest.mark.parametrize(
+    ("wrapper", "block", "config", "sizes"),
+    [
+        (EPInkling2MoELayer, Inkling2SparseMoeBlock, Inkling2TextConfig, TINY_INKLING2_TEXT),
+        (EPInkling2LoopMoELayer, Inkling2LoopSparseMoeBlock, Inkling2LoopTextConfig, TINY_INKLING2_LOOP_TEXT),
+    ],
+    ids=["inkling2", "inkling2_loop"],
+)
+def test_inkling2_layers_latch_the_fused_softcapped_swiglu_at_the_release_caps(wrapper, block, config, sizes):
+    """Lost, the latch is numerically invisible and costs the throughput. The CPU runs the combine's eager form, which
+    must be the release's own activation bit for bit, in both dtypes. Neither cap is a power of two, so a cap applied
+    as a product with its reciprocal shows too."""
+    moe = block(config(**sizes, mlp_gate_softcap=0.7, mlp_up_softcap=0.3))
+    layer = wrapper(moe, single_process_ep_config(sizes["n_routed_experts"])).cpu()
+
+    assert layer._fused_glu_mul == GluCombine.softcapped_silu(0.7, 0.3)
+    generator = torch.Generator().manual_seed(0)
+    for dtype in (torch.float32, torch.bfloat16):
+        gate, up = (
+            torch.randn(7, sizes["moe_intermediate_size"], generator=generator).mul(3).to(dtype) for _ in range(2)
+        )
+        assert torch.equal(layer._glu_combine(gate, up), moe.experts.act_fn(gate, up)), dtype
 
 
 def test_real_mistral4_module_activation_passes_the_gate():

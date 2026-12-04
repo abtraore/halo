@@ -219,8 +219,10 @@ Liger's: SwiGLU (`GluCombine.silu()`) or tanh-GeGLU (`GluCombine.gelu_tanh()`), 
 grouped-GEMM, per-expert-loop and ETP paths alike.
 
 One row-strided kernel pair (`halo/kernels/fused_glu.py`) serves every combine, each a `GluCombine`
-(`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`): the activation, the clamp placement and
-GptOss's `up + 1` are `tl.constexpr`, `alpha` and the bound runtime arguments. On a layer storing one fused
+(`silu`, `gelu_tanh`, `clamped_silu`, `silu_then_clamp`, `gptoss`, `softcapped_silu`): the activation, the
+clamp placement and GptOss's `up + 1` are `tl.constexpr`, `alpha`, the bound and the softcaps runtime
+arguments. Inkling 2 and Inkling-2-Mini latch `softcapped_silu` at their release's two caps, computed in fp32
+as the release computes it. On a layer storing one fused
 `[gate | up]` projection, a latched `GluCombine` runs its packed form (`GluCombine.packed`), which reads
 both halves in place and writes one `[..., 2M]` gradient.
 
