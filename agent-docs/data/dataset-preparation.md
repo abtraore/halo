@@ -385,17 +385,18 @@ much.
 
 The pack runs on up to `--num_proc` workers, one per 64 batches or per 512 MiB of token lists, whichever gives more, so
 a pack under 128 batches and 1 GiB runs in process. Under two shares of the reference kit's rows, starting the workers
-costs about what they save: its 100 batches (442 MB of ids) pack in 0.26 s in process, against 0.29 s on 2 workers and
-0.40 s on 16. A batch costs about 0.5 ms however short its rows, so the batches count as well as the bytes: 740 batches
-of 8 to 24 tokens a row pack in 0.13 s on the 11 workers the rule gives, against 0.40 s in process. The bytes set the
-count for rows past about 2,000 tokens (8 MiB a batch): 64 batches of 8,192-token rows pack in 1.1 s on their
-3 workers, against 1.5 s in process and 1.2 s on 16. TRL packs each 1000-row batch on its own, so every worker packs
+costs about what they save: its 100 batches (442 MB of ids) pack in 0.17 s in process, against 0.20 s on 2 workers and
+0.29 s on 16. A batch costs about 0.7 ms however short its rows, so the batches count as well as the bytes: 740 batches
+of 8 to 24 tokens a row pack in 0.14 s on the 11 workers the rule gives, against 0.51 s in process. The bytes set the
+count for rows past about 2,000 tokens (8 MiB a batch): 64 batches of 8,192-token rows pack in 0.31 s on their 3
+workers, against 0.44 s in process and 0.35 s on 16. TRL packs each 1000-row batch on its own, so every worker packs
 whole batches and the artifact holds the same rows at any worker count. `bfd` and `bfd_split` bin a batch as TRL's
 `_pack_bfd` does, from its row lengths alone, finding each row's bin by bisection where TRL walks a segment tree in
-Python, and gather each column's ids once in bin order, where TRL copies every list on its filter, its cut and its
-take. On the reference kit's FineWeb rows at `max_length` 4096, a 1000-row batch packs in 1.8 ms instead of 7.9 ms,
-into the same rows. Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a
-packed full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+Python, and copy each column's ids at most once, flattening a list view of the items' spans in bin order, where TRL
+copies every list on its filter, its cut and its take. On the reference kit's FineWeb rows at `max_length` 4096, a
+1000-row batch packs in 1.0 ms instead of 7.9 ms, into the same rows. Packed rows store no `attention_mask` (the
+packing collator builds its own and drops it), so a packed full-sequence text artifact holds `input_ids` and
+`seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed

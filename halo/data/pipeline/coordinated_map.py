@@ -152,12 +152,15 @@ def _pack_bfd_by_lengths(examples: pa.Table, seq_length: int, on_seq_length_over
     order, counts, totals = _bfd_bins(lengths.tolist(), seq_length)
     order = np.asarray(order, dtype=np.int64)
     starts, lengths = starts[order], lengths[order]
-    positions = pa.array(np.arange(lengths.sum()) + np.repeat(starts - np.cumsum(lengths) + lengths, lengths))
     offsets = np.cumsum([0, *totals])
-    packed = [
-        type(column).from_arrays(offsets.astype(column.offsets.type.to_pandas_dtype()), column.values.take(positions))
-        for column in columns
-    ]
+    packed = []
+    for column in columns:
+        # Each item's span of the whole child array, in bin order. Flattening the view reads the spans unchecked, so
+        # they are checked first: a damaged file's offsets may run past its values.
+        spans = pa.LargeListViewArray.from_arrays(starts, lengths, column.values)
+        spans.validate(full=True)
+        offsets_type = column.offsets.type.to_pandas_dtype()
+        packed.append(type(column).from_arrays(offsets.astype(offsets_type), pc.list_flatten(spans)))
     seq_lengths = pa.ListArray.from_arrays(np.cumsum([0, *counts], dtype=np.int32), pa.array(lengths, length_type))
     return pa.Table.from_arrays([*packed, seq_lengths], names=[*examples.column_names, "seq_lengths"])
 

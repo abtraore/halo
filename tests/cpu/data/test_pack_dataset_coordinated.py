@@ -184,6 +184,23 @@ def test_bfd_packs_trls_rows_from_the_row_lengths(overflow):
     assert 0 < without_rows < 300, "control: some batches, not all, must hold no non-empty row"
 
 
+@pytest.mark.parametrize("overflow", ["truncate", "split"])
+def test_bfd_refuses_offsets_that_run_past_their_values(overflow):
+    """A damaged Arrow file reads back unchecked: offsets past its values raise, where an unchecked flatten would read
+    past them."""
+    rows = pa.table({"input_ids": pa.array([[1, 2], [3]], type=pa.list_(pa.int32()))})
+    sink = pa.BufferOutputStream()
+    with pa.ipc.new_stream(sink, rows.schema) as writer:
+        writer.write_table(rows)
+    stream, offsets = bytearray(sink.getvalue().to_pybytes()), np.array([0, 2, 3], dtype=np.int32).tobytes()
+    assert stream.count(offsets) == 1, "control: the stream must hold the offsets once"
+    at = stream.find(offsets)
+    stream[at : at + len(offsets)] = np.array([0, 2, 5], dtype=np.int32).tobytes()  # the last row ends past the values
+    damaged = pa.ipc.open_stream(pa.py_buffer(bytes(stream))).read_all()
+    with pytest.raises(pa.ArrowInvalid, match="out of bounds"):
+        _pack_bfd_by_lengths(damaged, 8, overflow)
+
+
 def test_wrapped_rows_carry_the_lengths_of_their_documents(documents, tmp_path, monkeypatch):
     """Each row's ``seq_lengths`` sum to its length and cut the row exactly where its source documents end, so the
     packing collator isolates them."""
