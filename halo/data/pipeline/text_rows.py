@@ -277,8 +277,34 @@ def _build_rows_table(lengths: np.ndarray, ids: np.ndarray, cap: int | None, eos
     )
 
 
+def _texts(column: pa.ChunkedArray | None) -> list[str]:
+    """Each document of ``column`` that holds text, in order: a null, an empty text or a value that is not text gives
+    none, and so does no column."""
+    return [text for text in (column.to_pylist() if column is not None else []) if isinstance(text, str) and text]
+
+
+def _utf8_documents(column: pa.ChunkedArray | None) -> list[bytes]:
+    """:func:`_texts` as UTF-8 bytes, read off the buffers of a string column with no Python string made on the way.
+    Raises on bytes that are not UTF-8, which Arrow reads from Parquet without checking and gigatoken would encode as
+    they stand."""
+    if column is None or not (pa.types.is_string(column.type) or pa.types.is_large_string(column.type)):
+        return [text.encode() for text in _texts(column)]
+    binary = pa.large_binary() if pa.types.is_large_string(column.type) else pa.binary()
+    documents = []
+    for chunk in column.chunks:
+        try:
+            chunk.validate(full=True)
+        except pa.ArrowInvalid as error:
+            raise ValueError(
+                f"A text map batch holds a document that is not valid UTF-8 ({error}): Arrow reads a string column "
+                "from Parquet without checking its bytes. Rewrite the column from decoded text."
+            ) from None
+        documents += [document for document in chunk.view(binary).to_numpy(zero_copy_only=False) if document]
+    return documents
+
+
 def _process_text_batch(
-    batch: dict[str, list],
+    batch: pa.Table,
     *,
     tokenizer: PreTrainedTokenizer,
     text_field: str,
@@ -286,13 +312,13 @@ def _process_text_batch(
     eos: list[int],
     text_encoder: GigatokenTextEncoder | None,
 ) -> pa.Table:
-    """:func:`build_text_batch_processor`'s batch map. gigatoken encodes where the batch would take the backend path
-    and ``text_encoder`` was verified on this tokenizer as it stands."""
-    column = batch.get(text_field)
-    texts = [text for text in (column if column is not None else []) if isinstance(text, str) and text]
+    """:func:`build_text_batch_processor`'s batch map. gigatoken encodes the documents' UTF-8 bytes where the batch
+    would take the backend path and ``text_encoder`` was verified on this tokenizer as it stands."""
+    column = batch.column(text_field) if text_field in batch.column_names else None
     encoding = _batch_encoding(tokenizer)
-    if texts and encoding == "backend" and text_encoder is not None and text_encoder.is_built_for(tokenizer):
-        return _build_rows_table(*text_encoder(texts), cap, eos)
+    if encoding == "backend" and text_encoder is not None and text_encoder.is_built_for(tokenizer):
+        return _build_rows_table(*text_encoder(_utf8_documents(column)), cap, eos)
+    texts = _texts(column)
     if not texts:
         encoded = []
     elif encoding == "backend":
@@ -310,12 +336,12 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, list]], pa.Table]:
-    """Batched map (``batched=True``) of raw-text (pretraining) documents to token rows: one row per document holding
-    text, ending in an EOS so packing keeps boundaries. A batch is encoded as :func:`_batch_encoding` picks, the backend
-    path through gigatoken where :func:`build_gigatoken_text_encoder` gives an encoder, and returns as an Arrow table at
-    the widths datasets' writer gives these columns (int32 ids, an int8 all-ones mask built from the row lengths), built
-    from flat id arrays rather than a list per row.
+) -> Callable[[pa.Table], pa.Table]:
+    """Batched map (``batched=True``) of raw-text (pretraining) documents, read as Arrow tables, to token rows: one row
+    per document holding text, ending in an EOS so packing keeps boundaries. A batch is encoded as
+    :func:`_batch_encoding` picks, the backend path through gigatoken where :func:`build_gigatoken_text_encoder` gives
+    an encoder, and returns as an Arrow table at the widths datasets' writer gives these columns (int32 ids, an int8
+    all-ones mask built from the row lengths), built from flat id arrays rather than a list per row.
     ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
     eos = [tokenizer.eos_token_id] if append_eos and tokenizer.eos_token_id is not None else []
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.

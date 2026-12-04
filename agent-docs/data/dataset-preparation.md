@@ -351,7 +351,8 @@ every frozen object to the oldest generation.
 
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
 `halo/data/pipeline/text_rows.py`), with the ids one call per document gives, and writes no row for a document with
-no text or none the tokenizer reads, so a text bake runs no filter after its map. Each batch returns as an Arrow table, its all-ones attention mask built
+no text or none the tokenizer reads, so a text bake runs no filter after its map. Each batch arrives as an Arrow
+table and returns as one, its all-ones attention mask built
 from the row lengths rather than by the tokenizer. The map is `coordinated_balanced_map`
 (`halo/data/pipeline/coordinated_map.py`): it cuts the documents into runs of about 64 with equal text bytes, and
 `datasets` hands each worker an equal count of runs, so every worker tokenizes about an equal share of the text where
@@ -367,7 +368,9 @@ tokenizer's own call on every equivalence probe and on every added token inside 
 encodes them, in order and again in reverse, so that each also follows the others in gigatoken's pretoken cache
 (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once before the map,
 so forked workers inherit it, and each worker encodes one text at a time on its own thread: gigatoken's batch encode
-returns an awkward array, and importing awkward costs a bake more than batching saves. `prepare_dataset.py` builds
+returns an awkward array, and importing awkward costs a bake more than batching saves. Each text reaches gigatoken as
+the UTF-8 bytes of the batch's Arrow column, with no Python string made of it on the way, and a column whose bytes are
+not UTF-8 raises: Arrow reads a Parquet string column without checking them. `prepare_dataset.py` builds
 gigatoken's own tokenizer, the longest part of that build, while its input loads, and the next encoder built for the
 tokenizer takes it where the Rust backend and encoding state are still those it was built from. The encoder returns each
 text's id count and all the ids as two arrays, and the map cuts, ends and writes the rows on those arrays, so no id

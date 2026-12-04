@@ -175,6 +175,7 @@ def _tokenize_text(
         columns=[config.text_field],
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
+        batch_format="arrow",
     )
 
 

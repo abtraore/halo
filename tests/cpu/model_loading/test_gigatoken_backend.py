@@ -196,7 +196,8 @@ class _FakeGigatoken:
     gigatoken builds its own tables, so a token added to the tokenizer later reaches it only through a rebuild, and
     returns uint32 ids as gigatoken does. ``corrupt_encode(text, ids, previous)`` alters ``encode``'s ids for a text
     given the text encoded just before it, as a pretoken cache would; ``refuse`` raises at construction, as gigatoken
-    does for a pre-tokenizer it does not implement. ``built`` counts the tokenizers it built."""
+    does for a pre-tokenizer it does not implement. ``built`` counts the tokenizers it built. Its encode takes a text's
+    UTF-8 bytes, as the text encoder hands them over, and ``encoded`` lists the texts."""
 
     def __init__(self, corrupt=None, corrupt_encode=None, refuse=False):
         self._corrupt = corrupt
@@ -224,7 +225,8 @@ class _FakeGigatoken:
 
                 return _encode
 
-            def encode(self, text):
+            def encode(self, document):
+                text = document.decode()
                 previous = outer.encoded[-1] if outer.encoded else None
                 outer.encoded.append(text)
                 ids = self._copy.encode(text, add_special_tokens=False).ids
@@ -315,6 +317,11 @@ def _hf_ids(tokenizer, texts):
     return tokenizer(texts, add_special_tokens=False)["input_ids"]
 
 
+def _utf8(texts):
+    """Each text's UTF-8 bytes, as the text map hands them to the encoder."""
+    return [text.encode() for text in texts]
+
+
 def _rows(encoded):
     """The text encoder's id counts and ids, one list per text."""
     lengths, ids = encoded
@@ -340,7 +347,7 @@ def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypat
     tokenizer = _tokenizer()
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     assert encoder is not None and encoder.is_built_for(tokenizer)
-    assert _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert _rows(encoder(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
 
 
 @pytest.mark.parametrize(
@@ -496,10 +503,10 @@ def test_a_text_holding_a_code_point_newer_than_python_unicode_takes_the_tokeniz
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     texts = ["a b", "\u088f a b", "c d"]
     fake.encoded.clear()
-    assert _rows(encoder(texts)) == _hf_ids(tokenizer, texts)
-    assert _rows(encoder(texts[1:2])) == _hf_ids(tokenizer, texts[1:2])
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
+    assert _rows(encoder(_utf8(texts[1:2]))) == _hf_ids(tokenizer, texts[1:2])
     assert fake.encoded == ["a b", "c d"]
-    assert [fake.Tokenizer(tokenizer).encode(text).tolist() for text in texts] != _hf_ids(tokenizer, texts)
+    assert [fake.Tokenizer(tokenizer).encode(text.encode()).tolist() for text in texts] != _hf_ids(tokenizer, texts)
 
 
 def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkeypatch):
@@ -512,7 +519,7 @@ def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkey
     restored_tokenizer, restored = pickle.loads(pickle.dumps((tokenizer, encoder)))
     assert restored._encoder is None and restored.is_built_for(restored_tokenizer)
     fake.encoded.clear()
-    assert _rows(restored(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert _rows(restored(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
     assert fake.encoded == _TEXTS
     tokenizer.add_tokens(["c d"])
     changed_tokenizer, changed = pickle.loads(pickle.dumps((tokenizer, encoder)))
@@ -526,10 +533,10 @@ def test_only_the_next_text_encoder_build_takes_the_gigatoken_tokenizer_built_ah
     tokenizer = _tokenizer()
     tb.warm_gigatoken_text_encoder(tokenizer)
     first = tb.build_gigatoken_text_encoder(tokenizer)
-    assert fake.built == 1 and _rows(first(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert fake.built == 1 and _rows(first(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
     _swap_word_ids(tokenizer, "f", "g")
     second = tb.build_gigatoken_text_encoder(tokenizer)
-    assert _rows(second(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert _rows(second(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
     assert fake.built == 2
 
 
@@ -555,7 +562,7 @@ def test_a_tokenizer_changed_after_the_warm_up_gets_another_gigatoken_tokenizer(
     change(tokenizer)
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
     assert fake.built == 2 and encoder is not None
-    assert _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert _rows(encoder(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
 
 
 def test_a_refused_build_drops_the_gigatoken_tokenizer_built_ahead(monkeypatch):
@@ -568,7 +575,7 @@ def test_a_refused_build_drops_the_gigatoken_tokenizer_built_ahead(monkeypatch):
     tokenizer.split_special_tokens = False
     _swap_word_ids(tokenizer, "f", "g")
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
-    assert _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert _rows(encoder(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
 
 
 @pytest.mark.parametrize(
@@ -592,7 +599,7 @@ def test_a_tokenizer_with_its_own_equality_is_not_warmed_and_still_gets_a_text_e
     tb.warm_gigatoken_text_encoder(tokenizer)
     assert fake.built == 1, "the warm-up built for a tokenizer with its own equality"
     encoder = tb.build_gigatoken_text_encoder(tokenizer)
-    assert encoder is not None and _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert encoder is not None and _rows(encoder(_utf8(_TEXTS))) == _hf_ids(tokenizer, _TEXTS)
 
 
 def _time_out(*args):
@@ -651,7 +658,7 @@ def test_the_text_map_encodes_through_a_verified_gigatoken(monkeypatch, caplog, 
     with caplog.at_level("INFO", logger="halo.data.pipeline.text_rows"):
         process = build_text_batch_processor(tokenizer, max_length=4, append_eos=append_eos, truncate=truncate)
     fake.encoded.clear()
-    out = process({"text": [*_TEXTS, "", None]})
+    out = process(pa.table({"text": [*_TEXTS, "", None]}))
     assert fake.encoded == _TEXTS
     eos = [tokenizer.eos_token_id] if append_eos else []
     expected = [(ids[: 4 - len(eos)] if truncate else ids) + eos for ids in _hf_ids(tokenizer, _TEXTS)]
@@ -696,10 +703,40 @@ def test_a_tokenizer_changed_after_the_processor_was_built_leaves_gigatoken(monk
     process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
     change(tokenizer)
     fake.encoded.clear()
-    out = process({"text": _TEXTS})
+    out = process(pa.table({"text": _TEXTS}))
     assert fake.encoded == []
     assert out.column("input_ids").to_pylist() == _hf_ids(tokenizer, _TEXTS)
-    assert _hf_ids(tokenizer, _TEXTS) != [fake.Tokenizer(_tokenizer()).encode(text).tolist() for text in _TEXTS]
+    assert _hf_ids(tokenizer, _TEXTS) != [
+        fake.Tokenizer(_tokenizer()).encode(text.encode()).tolist() for text in _TEXTS
+    ]
+
+
+def test_the_text_map_reads_a_large_string_column_in_chunks_through_gigatoken(monkeypatch):
+    """A big split's text column can be large_string and come in several chunks, and any other column reads as its
+    Python values, as on the tokenizer's path: gigatoken gets every text in order, and a null, an empty text or a value
+    that is not text writes no row."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    process = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)
+    for column in (
+        pa.chunked_array([[*_TEXTS[:3], None], ["", *_TEXTS[3:]]], pa.large_string()),
+        pa.array([*_TEXTS[:3], None, "", *_TEXTS[3:]]).dictionary_encode(),
+    ):
+        fake.encoded.clear()
+        out = process(pa.table({"text": column}))
+        assert fake.encoded == _TEXTS
+        assert out.column("input_ids").to_pylist() == _hf_ids(tokenizer, _TEXTS)
+    assert process(pa.table({"text": [1, 2]})).num_rows == 0
+
+
+def test_the_text_map_refuses_a_text_that_is_not_utf8(monkeypatch):
+    """Arrow reads a Parquet string column without checking its bytes, and gigatoken would encode them as they
+    stand."""
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken())
+    process = build_text_batch_processor(_tokenizer(), max_length=64, append_eos=False, truncate=False)
+    with pytest.raises(ValueError, match="not valid UTF-8"):
+        process(pa.table({"text": pa.array([b"a b", b"c \xff d"], pa.binary()).view(pa.string())}))
 
 
 def test_the_text_bake_takes_the_gigatoken_tokenizer_built_ahead_of_it(monkeypatch):
@@ -757,10 +794,10 @@ def test_the_real_text_encoder_matches_the_tokenizer():
         "\u088f's",
         "\U00011de01234",
     ]
-    assert _rows(encoder(texts)) == _hf_ids(tokenizer, texts)
-    assert _rows(pickle.loads(pickle.dumps(encoder))(texts)) == _hf_ids(tokenizer, texts)
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
+    assert _rows(pickle.loads(pickle.dumps(encoder))(_utf8(texts))) == _hf_ids(tokenizer, texts)
     # A batch whose every text takes the tokenizer leaves gigatoken an empty one.
-    assert _rows(encoder(texts[-2:])) == _hf_ids(tokenizer, texts[-2:])
+    assert _rows(encoder(_utf8(texts[-2:]))) == _hf_ids(tokenizer, texts[-2:])
 
 
 def test_the_real_text_encoder_never_imports_awkward():
@@ -773,7 +810,7 @@ def test_the_real_text_encoder_never_imports_awkward():
         "from tests.common.models import INKLING_SMALL\n"
         "from tests.common.tokenizers import load_cached_tokenizer\n"
         "encoder = tb.build_gigatoken_text_encoder(load_cached_tokenizer(INKLING_SMALL))\n"
-        "assert encoder is not None and encoder(['plain text', 'more text'])[0].size == 2\n"
+        "assert encoder is not None and encoder([b'plain text', b'more text'])[0].size == 2\n"
         "assert 'awkward' not in sys.modules, 'awkward was imported'\n"
     )
     run = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, check=False)

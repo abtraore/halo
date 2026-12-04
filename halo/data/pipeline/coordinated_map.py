@@ -1047,19 +1047,27 @@ def coordinated_balanced_map(
     columns: list[str],
     desc: str,
     num_proc: int = DATASET_NUM_PROC,
+    batch_format: str | None = None,
 ) -> Dataset:
     """COLLECTIVE: a batched :func:`coordinated_map` of ``map_fn`` over ``dataset`` that drops every source column, its
-    workers taking runs of rows of about equal total ``row_costs`` where datasets would give each an equal row count, so
-    no worker waits on a heavy one. ``map_fn`` sees the ``columns`` it reads, about a default batch of rows per call, and
-    the rows and their format come back as the plain map gives them. For a ``map_fn`` whose rows depend on their own
+    workers taking runs of rows of about equal total ``row_costs`` where datasets would give each an equal row count,
+    so no worker waits on a heavy one. ``map_fn`` sees the ``columns`` it reads, about a default batch of rows per
+    call, in ``batch_format`` where given (``"arrow"``: a ``pa.Table``) and else in the dataset's format, and the rows
+    and the dataset's format come back as the plain map gives them. For a ``map_fn`` whose rows depend on their own
     input rows alone, as its batches are cut where the runs fall. Outside :func:`scratch_dataset_maps` its cache name
-    holds the run size and ``columns``, so it never completes the shards of a plain map."""
+    holds the run size, ``columns`` and ``batch_format``, so it never completes the shards of a plain map."""
+    source = dataset if batch_format is None else dataset.with_format(batch_format)
     map_kwargs = {"batched": True, "remove_columns": list(dataset.column_names)}
-    cache_key_extras = {"balanced_run_rows": _BALANCED_RUN_ROWS, "columns": list(columns)}
+    cache_key_extras = {
+        "balanced_run_rows": _BALANCED_RUN_ROWS,
+        "columns": list(columns),
+        "batch_format": batch_format,
+    }
     if not _maps_in_workers(num_proc) or not len(dataset):
-        return coordinated_map(
-            dataset, map_fn, desc=desc, num_proc=num_proc, cache_key_extras=cache_key_extras, **map_kwargs
+        mapped = coordinated_map(
+            source, map_fn, desc=desc, num_proc=num_proc, cache_key_extras=cache_key_extras, **map_kwargs
         )
+        return _with_transmitted_format(mapped, dataset)
     costs = np.asarray(row_costs, dtype=np.float64)
     if costs.shape != (len(dataset),) or not np.isfinite(costs).all() or (costs < 0).any():
         raise ValueError(
@@ -1068,11 +1076,11 @@ def coordinated_balanced_map(
         )
     operation_name = f"map operation ({desc})"
     reject_self_capturing_fn(map_fn, num_proc, operation_name)
-    cache_file_name = _resolve_cache_file_name("map", map_fn, dataset, desc, map_kwargs, cache_key_extras)
+    cache_file_name = _resolve_cache_file_name("map", map_fn, source, desc, map_kwargs, cache_key_extras)
     runs = _balanced_runs(costs, _BALANCED_RUN_ROWS, _MAP_BATCH_ROWS)
     num_proc = max(1, min(num_proc, len(runs)))  # no idle worker, and no datasets warning about one
     run_map = _ShippedOnceCallable(
-        functools.partial(_map_runs, rows=_formatted_columns(dataset, columns), map_fn=map_fn), None, cache_file_name
+        functools.partial(_map_runs, rows=_formatted_columns(source, columns), map_fn=map_fn), None, cache_file_name
     )
 
     def map_runs(**operation_kwargs) -> Dataset:

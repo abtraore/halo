@@ -141,14 +141,14 @@ def _encoding_state(tokenizer: PreTrainedTokenizerFast) -> tuple | None:
     )
 
 
-def _has_unassigned_code_point(text: str) -> bool:
-    """Whether ``text`` holds a code point Python's Unicode database (15.0 on Python 3.12) leaves unassigned. gigatoken's
-    regex classes the letters, marks and digits Unicode 17.0 added, where the tokenizers library's stops at 16.0, so a
-    contraction or a digit group next to one splits otherwise. Looks only at the non-ASCII characters."""
-    if text.isascii():
+def _has_unassigned_code_point(document: bytes) -> bool:
+    """Whether ``document``, UTF-8, holds a code point Python's Unicode database (15.0 on Python 3.12) leaves
+    unassigned. gigatoken's regex classes the letters, marks and digits Unicode 17.0 added, where the tokenizers
+    library's stops at 16.0, so a contraction or a digit group next to one splits otherwise. Decodes only the bytes
+    past ASCII: no character past ASCII holds an ASCII byte in UTF-8."""
+    if document.isascii():
         return False
-    rest = text.encode("utf-8", "surrogatepass").translate(None, _ASCII_BYTES).decode("utf-8", "surrogatepass")
-    return any(unicodedata.category(char) == "Cn" for char in set(rest))
+    return any(unicodedata.category(char) == "Cn" for char in set(document.translate(None, _ASCII_BYTES).decode()))
 
 
 def _split_rows(lengths: np.ndarray, ids: np.ndarray) -> list[np.ndarray]:
@@ -158,9 +158,9 @@ def _split_rows(lengths: np.ndarray, ids: np.ndarray) -> list[np.ndarray]:
 
 class GigatokenTextEncoder:
     """``tokenizer(texts, add_special_tokens=False)``'s ids for the tokenizer state it was verified on, as each text's id
-    count and all the ids in order, through gigatoken's encode of one text at a time on the calling thread, and a text
-    holding a code point newer than Python's Unicode database through the tokenizer itself. A forked worker uses the
-    Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
+    count and all the ids in order, through gigatoken's encode of one text's UTF-8 bytes at a time on the calling
+    thread, and a text holding a code point newer than Python's Unicode database through the tokenizer itself. A forked
+    worker uses the Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast, gigatoken_tokenizer: Any = None) -> None:
         """``gigatoken_tokenizer``: one built ahead for this state of ``tokenizer``, else one is built here."""
@@ -169,16 +169,17 @@ class GigatokenTextEncoder:
         self._state = _encoding_state(tokenizer)
         self._encoder = gigatoken.Tokenizer(tokenizer) if gigatoken_tokenizer is None else gigatoken_tokenizer
 
-    def __call__(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    def __call__(self, documents: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+        """The ids of ``documents``, each a text's UTF-8 bytes, which no Python string holds on gigatoken's way."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._hf)
-        newer = [_has_unassigned_code_point(text) for text in texts]
-        lengths, ids = self._encode_on_gigatoken([text for text, new in zip(texts, newer, strict=True) if not new])
+        newer = [_has_unassigned_code_point(document) for document in documents]
+        lengths, ids = self._encode_on_gigatoken([doc for doc, new in zip(documents, newer, strict=True) if not new])
         if not any(newer):
             return lengths, ids
         own = iter(
             self._hf(
-                [text for text, new in zip(texts, newer, strict=True) if new],
+                [document.decode() for document, new in zip(documents, newer, strict=True) if new],
                 add_special_tokens=False,
                 return_attention_mask=False,
                 verbose=False,
@@ -201,11 +202,11 @@ class GigatokenTextEncoder:
     def __getstate__(self) -> dict[str, Any]:
         return {**self.__dict__, "_encoder": None}
 
-    def _encode_on_gigatoken(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
-        """gigatoken's ids for every text in ``texts``, as each text's id count and all the ids. One ``encode`` per
-        text, each a numpy array: the batch encode returns an awkward array, whose import costs a bake more CPU than
-        the batch saves."""
-        rows = [self._encoder.encode(text) for text in texts]
+    def _encode_on_gigatoken(self, documents: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
+        """gigatoken's ids for each of ``documents``, UTF-8 bytes, as each one's id count and all the ids. One
+        ``encode`` per document, each a numpy array: the batch encode returns an awkward array, whose import costs a
+        bake more CPU than the batch saves."""
+        rows = [self._encoder.encode(document) for document in documents]
         lengths = np.array([row.size for row in rows], dtype=np.int64)
         return lengths, np.concatenate(rows) if rows else np.zeros(0, dtype=np.uint32)
 
@@ -342,8 +343,9 @@ def _is_faithful_on_probes(encoder: GigatokenTextEncoder, tokenizer: PreTrainedT
     added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
     probes = [*_equivalence_probes(tokenizer), "".join(f"x{token}y {token}\n" for token in added)]
     expected = tokenizer(probes, add_special_tokens=False)["input_ids"]
-    in_order = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(probes))]
-    in_reverse = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(probes[::-1]))]
+    documents = [probe.encode() for probe in probes]
+    in_order = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(documents))]
+    in_reverse = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(documents[::-1]))]
     return in_order == expected and in_reverse[::-1] == expected
 
 

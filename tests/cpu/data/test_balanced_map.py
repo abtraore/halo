@@ -33,6 +33,16 @@ def _lengths_table(batch):
     return pa.table(_lengths(batch))
 
 
+def _lengths_of_arrow(batch):
+    """``_lengths`` of an Arrow batch, refusing any other."""
+    assert isinstance(batch, pa.Table), type(batch)
+    return _lengths(batch.to_pydict())
+
+
+def _lengths_of_either(batch):
+    return _lengths(batch.to_pydict() if isinstance(batch, pa.Table) else batch)
+
+
 def _ids(batch):
     return {"id": batch["id"]}
 
@@ -72,18 +82,33 @@ def test_balanced_runs_are_never_empty_or_longer_than_the_cap():
     assert lengths.min() >= 1 and lengths.max() <= 500 and lengths.sum() == len(costs)
 
 
-@pytest.mark.parametrize("map_fn", [_lengths, _lengths_table], ids=["dict-batches", "arrow-tables"])
-def test_balanced_map_writes_the_plain_maps_rows_at_any_worker_count(monkeypatch, tmp_path, map_fn):
+@pytest.mark.parametrize(
+    ("map_fn", "batch_format"),
+    [(_lengths, None), (_lengths_table, None), (_lengths_of_arrow, "arrow")],
+    ids=["dict-batches", "arrow-tables", "arrow-batches"],
+)
+def test_balanced_map_writes_the_plain_maps_rows_at_any_worker_count(monkeypatch, tmp_path, map_fn, batch_format):
     dataset = _skewed_texts()
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "plain"))
     plain = coordinated_map(
-        dataset, map_fn, desc="lengths", num_proc=1, batched=True, remove_columns=dataset.column_names
+        dataset if batch_format is None else dataset.with_format(batch_format),
+        map_fn,
+        desc="lengths",
+        num_proc=1,
+        batched=True,
+        remove_columns=dataset.column_names,
     )
     balanced = {}
     for workers in (1, _WORKERS):
         monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"balanced-{workers}"))
         balanced[workers] = coordinated_balanced_map(
-            dataset, map_fn, row_costs=_costs(dataset), columns=["text"], desc="lengths", num_proc=workers
+            dataset,
+            map_fn,
+            row_costs=_costs(dataset),
+            columns=["text"],
+            desc="lengths",
+            num_proc=workers,
+            batch_format=batch_format,
         )
 
     for result in balanced.values():
@@ -130,6 +155,39 @@ def test_balanced_map_reads_and_returns_the_format_a_plain_map_does(monkeypatch,
 
     assert (balanced.format, balanced._format_columns) == (plain.format, plain._format_columns)
     assert balanced.with_format(None).to_dict() == plain.with_format(None).to_dict()
+
+
+@pytest.mark.parametrize("workers", [1, _WORKERS], ids=["in-process", "workers"])
+def test_a_balanced_map_hands_the_batch_format_asked_and_returns_the_sources(monkeypatch, tmp_path, workers):
+    dataset = _skewed_texts(300).with_format("numpy")
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    plain = coordinated_balanced_map(dataset, _lengths, _costs(dataset), ["text"], desc="fmt", num_proc=workers)
+
+    arrow = coordinated_balanced_map(
+        dataset, _lengths_of_arrow, _costs(dataset), ["text"], desc="fmt", num_proc=workers, batch_format="arrow"
+    )
+
+    assert (arrow.format, arrow._format_columns) == (plain.format, plain._format_columns)
+    assert arrow.with_format(None).to_dict() == plain.with_format(None).to_dict()
+
+
+@pytest.mark.parametrize("workers", [1, _WORKERS], ids=["in-process", "workers"])
+def test_the_batch_format_a_balanced_map_reads_enters_its_cache_name(monkeypatch, tmp_path, workers):
+    """The same map_fn can write other rows from another format's batches. A dataset read from files is named by
+    those files, which its format leaves as they are."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    _skewed_texts(100).save_to_disk(str(tmp_path / "texts"))
+    dataset = Dataset.load_from_disk(str(tmp_path / "texts"))
+    stamps = {
+        getattr(
+            coordinated_balanced_map(
+                dataset, _lengths_of_either, _costs(dataset), ["text"], desc="fmt", num_proc=workers, batch_format=fmt
+            ),
+            CACHE_KEY_ATTR,
+        )
+        for fmt in (None, "arrow")
+    }
+    assert len(stamps) == 2
 
 
 def test_the_columns_a_balanced_map_reads_enter_its_cache_name(monkeypatch, tmp_path):

@@ -307,7 +307,7 @@ def test_text_batch_processor_matches_one_call_per_document(append_eos, truncate
     texts = ["a b c d e f g", "", None, "b a", "g " * 9, "c d e f"]
     process = build_text_batch_processor(tokenizer, max_length=4, append_eos=append_eos, truncate=truncate)
 
-    out = process({"id": list(range(len(texts))), "text": texts})
+    out = process(pa.table({"id": list(range(len(texts))), "text": texts}))
 
     eos = [tokenizer.eos_token_id] if append_eos else []
     expected = {"input_ids": [], "attention_mask": []}
@@ -327,9 +327,9 @@ def test_text_batch_processor_refuses_a_token_id_int32_cannot_hold(monkeypatch, 
     process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
     monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: [[1, outside] for _ in texts])
     with pytest.raises(ValueError, match="int32"):
-        process({"text": ["a b"]})
+        process(pa.table({"text": ["a b"]}))
     monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: [[1, edge] for _ in texts])
-    assert process({"text": ["a b"]}).column("input_ids").to_pylist() == [[1, edge]]
+    assert process(pa.table({"text": ["a b"]})).column("input_ids").to_pylist() == [[1, edge]]
 
 
 @pytest.mark.parametrize("dtype", [np.uint32, np.int64], ids=["gigatoken-uint32", "tokenizer-int64"])
@@ -346,7 +346,7 @@ def test_text_batch_processor_refuses_a_none_from_the_tokenizer(monkeypatch, enc
     process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
     monkeypatch.setattr(text_rows, "_encode_in_backend", lambda tokenizer, texts: encoded)
     with pytest.raises(ValueError, match="None"):
-        process({"text": ["a b", "c"]})
+        process(pa.table({"text": ["a b", "c"]}))
 
 
 def test_text_batch_processor_refuses_a_max_length_below_its_eos():
@@ -358,7 +358,7 @@ def test_text_batch_processor_refuses_a_max_length_below_its_eos():
 def test_text_batch_processor_writes_no_row_for_a_batch_without_the_text_field():
     """A missing ``text_field`` leaves every row out, so the bake's empty-split refusal names the field."""
     process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, text_field="body")
-    assert process({"text": ["a b", "c"]}).to_pydict() == {"input_ids": [], "attention_mask": []}
+    assert process(pa.table({"text": ["a b", "c"]})).to_pydict() == {"input_ids": [], "attention_mask": []}
 
 
 def test_text_row_costs_follow_the_rows_a_dataset_shows():
@@ -383,7 +383,7 @@ def test_a_tokenizer_overriding_its_encode_step_is_called_once_per_document():
 
     tokenizer.__class__ = _SingleTextHook
     texts = ["a b c", "d e f g"]
-    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)(pa.table({"text": texts}))
 
     per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
     assert out.column("input_ids").to_pylist() == per_document
@@ -394,14 +394,21 @@ def test_text_batch_processor_writes_no_row_for_text_that_encodes_to_nothing():
     """Whitespace, or anything else the tokenizer reads as no token, writes no row without an EOS to carry."""
     tokenizer = word_level_tokenizer(_TEXT_WORDS)
     process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
-    out = process({"text": ["a b", "   ", "\t\n"]})
+    out = process(pa.table({"text": ["a b", "   ", "\t\n"]}))
     assert out.column("input_ids").to_pylist() == [tokenizer("a b", add_special_tokens=False)["input_ids"]]
 
 
-def test_text_batch_processor_reads_a_batch_formatted_as_arrays():
-    process = build_text_batch_processor(word_level_tokenizer(_TEXT_WORDS), max_length=8, append_eos=False)
-    out = process({"text": np.array(["a b", "", "c"], dtype=object)})
-    assert len(out) == 2
+def test_text_batch_processor_reads_a_large_string_column_in_chunks():
+    """A big split's text column can be large_string and come in several chunks, and any column reads as its Python
+    values: one of integers writes no row, as a missing one does."""
+    tokenizer = word_level_tokenizer(_TEXT_WORDS)
+    process = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)
+    expected = tokenizer(["a b", "c"], add_special_tokens=False)["input_ids"]
+    out = process(pa.table({"text": pa.chunked_array([["a b", None], ["", "c"]], type=pa.large_string())}))
+    assert out.column("input_ids").to_pylist() == expected
+    out = process(pa.table({"text": pa.array(["a b", None, "", "c"]).dictionary_encode()}))
+    assert out.column("input_ids").to_pylist() == expected
+    assert process(pa.table({"text": [1, 2]})).num_rows == 0
 
 
 def test_the_backend_path_encodes_as_the_tokenizers_own_call_after_any_earlier_call():
@@ -412,7 +419,9 @@ def test_the_backend_path_encodes_as_the_tokenizers_own_call_after_any_earlier_c
     texts = ["a b c d e f g", "b <eos> c", "g g g g g g g g g"]
     for split_special_tokens in (False, True):
         tokenizer.split_special_tokens = split_special_tokens
-        out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)({"text": texts})
+        out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)(
+            pa.table({"text": texts})
+        )
         expected = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
         assert out.column("input_ids").to_pylist() == expected
 
@@ -429,7 +438,7 @@ def test_a_tokenizer_reading_its_encodings_its_own_way_goes_through_its_call():
 
     tokenizer.__class__ = _Remapped
     texts = ["a b c", "d e"]
-    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)(pa.table({"text": texts}))
     assert out.column("input_ids").to_pylist() == tokenizer(texts, add_special_tokens=False)["input_ids"]
 
 
@@ -445,7 +454,7 @@ def test_an_encode_step_set_on_the_instance_is_honoured():
 
     tokenizer._encode_plus = reversed_for_one_text
     texts = ["a b c", "d e f g"]
-    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)(pa.table({"text": texts}))
     per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
     assert out.column("input_ids").to_pylist() == per_document
 
@@ -469,7 +478,9 @@ def test_a_tokenizer_overriding_how_its_call_picks_truncation_goes_through_its_c
 
     tokenizer.__class__ = _Capped
     texts = ["a b c d e f g", "g g g g g g"]
-    out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)({"text": texts})
+    out = build_text_batch_processor(tokenizer, max_length=64, append_eos=False, truncate=False)(
+        pa.table({"text": texts})
+    )
     assert text_rows._batch_encoding(tokenizer) == "call"
     assert out.column("input_ids").to_pylist() == tokenizer(texts, add_special_tokens=False)["input_ids"]
 
@@ -488,7 +499,7 @@ def test_a_step_set_after_the_processor_was_built_still_counts():
     tokenizer._encode_plus = reversed_for_one_text
     texts = ["a b c", "d e f g"]
     per_document = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
-    assert process({"text": texts}).column("input_ids").to_pylist() == per_document
+    assert process(pa.table({"text": texts})).column("input_ids").to_pylist() == per_document
 
 
 def test_a_tokenizer_overriding_its_call_is_called_once_per_document():
@@ -504,7 +515,7 @@ def test_a_tokenizer_overriding_its_call_is_called_once_per_document():
 
     tokenizer.__class__ = _SingleTextCall
     texts = ["a b c", "d e f g"]
-    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)({"text": texts})
+    out = build_text_batch_processor(tokenizer, max_length=8, append_eos=False)(pa.table({"text": texts}))
     assert out.column("input_ids").to_pylist() == [
         tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts
     ]
