@@ -62,6 +62,11 @@ logger = logging.getLogger(__name__)
 _MAP_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 # Rows per run of a balanced map: enough runs that equal-cost runs even out across any worker count.
 _BALANCED_RUN_ROWS = 64
+# A pack worker's share: 64 batches or 512 MiB of token lists, whichever gives more workers. Under two shares of the
+# reference kit's rows, starting the workers costs about what they save. A batch costs a floor however short its rows,
+# so the batches count as well as the bytes.
+_PACK_BATCHES_PER_WORKER = 64
+_PACK_BYTES_PER_WORKER = 512 * 2**20
 # How long a read of a parallel datasets operation's results waits on an empty queue before it checks its workers.
 _RESULT_POLL_S = 0.05
 
@@ -841,8 +846,9 @@ def coordinated_pack(
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset:
     """COLLECTIVE: TRL's ``pack_dataset`` into a deterministic cache file the other ranks reuse. Workers pack whole
-    batches, so rows match TRL's single-process pack at any worker count. The packed rows carry no ``attention_mask``:
-    the packing collator builds its own and drops it."""
+    batches, so rows match TRL's single-process pack at any worker count. ``num_proc`` caps the workers, one per share
+    of the batches or of the token lists, whichever gives more, so a small pack runs in process. The packed rows carry
+    no ``attention_mask``: the packing collator builds its own and drops it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
     if seq_length < 1:
@@ -857,7 +863,9 @@ def coordinated_pack(
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
     batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _MAP_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
+    # No worker without a share of the batches or of the lists, and none idle, which datasets warns about.
+    shares = max(len(batch_starts) // _PACK_BATCHES_PER_WORKER, documents.data.nbytes // _PACK_BYTES_PER_WORKER)
+    num_proc = max(1, min(num_proc, len(batch_starts), shares))
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )

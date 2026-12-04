@@ -121,6 +121,7 @@ def test_the_pack_is_trls_single_process_pack_at_any_worker_count(documents, tmp
         "control: the input must be batch-boundary sensitive"
     )
 
+    monkeypatch.setattr(coordinated_map, "_PACK_BYTES_PER_WORKER", 1)  # every worker count stands
     for num_proc in (1, 2, 3):
         monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-{strategy}-{num_proc}"))
         packed = coordinated_pack(documents, _SEQ_LENGTH, strategy, num_proc=num_proc)
@@ -206,8 +207,9 @@ def test_wrapped_rows_carry_the_lengths_of_their_documents(documents, tmp_path, 
     assert boundaries == document_ends | set(range(_SEQ_LENGTH, consumed + 1, _SEQ_LENGTH)), "pieces cut elsewhere"
 
 
-def test_a_follower_at_another_worker_count_reads_the_writers_cache(documents, tmp_path):
+def test_a_follower_at_another_worker_count_reads_the_writers_cache(documents, tmp_path, monkeypatch):
     """The load rank's pack at 3 workers is what a follower at 1 or 2 workers loads: no new cache file."""
+    monkeypatch.setattr(coordinated_map, "_PACK_BYTES_PER_WORKER", 1)  # every worker count stands
     cache = tmp_path / "cache"
     written = coordinated_pack(documents, _SEQ_LENGTH, "bfd_split", num_proc=3)
     files = set(os.listdir(cache))
@@ -216,6 +218,34 @@ def test_a_follower_at_another_worker_count_reads_the_writers_cache(documents, t
         assert set(os.listdir(cache)) == files, f"num_proc={num_proc} repacked: {set(os.listdir(cache)) - files}"
         assert _rows(follower) == _rows(written)
         assert rank_stable_dataset_id(follower) == rank_stable_dataset_id(written)
+
+
+def test_a_pack_takes_a_worker_per_share_of_its_batches_or_its_token_lists(documents, monkeypatch):
+    """One worker per whole share of the batches or of the token lists, whichever gives more, the ``attention_mask``
+    the pack drops not counted, and at least one, at most ``num_proc`` and one per batch: this small pack runs in
+    process at the default shares."""
+    handed = []
+    operation = coordinated_map.coordinated_dataset_operation
+
+    def recording_operation(*args, **kwargs):
+        handed.append(kwargs["num_proc"])
+        return operation(*args, **kwargs)
+
+    monkeypatch.setattr(coordinated_map, "coordinated_dataset_operation", recording_operation)
+    lists = documents.remove_columns("attention_mask").data.nbytes
+    coordinated_pack(documents, _SEQ_LENGTH, "bfd", num_proc=3)
+    # (batches, bytes) per worker and the count asked for, over the pack's 3 batches.
+    for batches, size, num_proc in (
+        (2, lists // 2 + 1, 3),
+        (2, lists // 2, 3),
+        (1, lists + 1, 3),
+        (1, lists + 1, 2),
+        (4, 1, 4),
+    ):
+        monkeypatch.setattr(coordinated_map, "_PACK_BATCHES_PER_WORKER", batches)
+        monkeypatch.setattr(coordinated_map, "_PACK_BYTES_PER_WORKER", size)
+        coordinated_pack(documents, _SEQ_LENGTH, "bfd", num_proc=num_proc)
+    assert handed == [1, 1, 2, 3, 2, 3], f"workers for shares of the {lists}-byte lists in 3 batches: {handed}"
 
 
 def test_a_cached_pack_that_stored_the_mask_is_not_served(documents, tmp_path):
