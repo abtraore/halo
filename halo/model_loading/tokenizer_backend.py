@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import unicodedata
+import weakref
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
@@ -43,6 +44,13 @@ _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
 _ASCII_BYTES = bytes(range(128))
+
+# The gigatoken tokenizer each tokenizer's warm-up built, beside the Rust backend and encoding state it was built from,
+# until the tokenizer's next text encoder build takes it. Weak, as a dropped tokenizer must not be kept alive, which
+# holds while gigatoken's tokenizer keeps no reference to it.
+_warmed_gigatoken_tokenizers: weakref.WeakKeyDictionary[Any, tuple[Any, tuple | None, Any]] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -104,6 +112,8 @@ def _encoding_state(tokenizer: PreTrainedTokenizerFast) -> tuple | None:
         components = tuple(
             None if part is None else part.__getstate__() for part in (backend.normalizer, backend.pre_tokenizer)
         )
+    except OSError:  # a caller's own, a deadline handler's say
+        raise
     except Exception:  # tokenizers raises a bare Exception for a custom component
         return None
     model = backend.model
@@ -152,11 +162,12 @@ class GigatokenTextEncoder:
     holding a code point newer than Python's Unicode database through the tokenizer itself. A forked worker uses the
     Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerFast, gigatoken_tokenizer: Any = None) -> None:
+        """``gigatoken_tokenizer``: one built ahead for this state of ``tokenizer``, else one is built here."""
         self._hf = tokenizer
         self._backend = tokenizer.backend_tokenizer
         self._state = _encoding_state(tokenizer)
-        self._encoder = gigatoken.Tokenizer(tokenizer)
+        self._encoder = gigatoken.Tokenizer(tokenizer) if gigatoken_tokenizer is None else gigatoken_tokenizer
 
     def __call__(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         if self._encoder is None:
@@ -336,15 +347,37 @@ def _is_faithful_on_probes(encoder: GigatokenTextEncoder, tokenizer: PreTrainedT
     return in_order == expected and in_reverse[::-1] == expected
 
 
+def _has_identity_equality(tokenizer: Any) -> bool:
+    """Whether ``tokenizer``'s class compares and hashes by identity, as a weak dictionary keyed by it needs: every
+    lookup would call an equality of its own, and two tokenizers equal by it would share one entry."""
+    kind = type(tokenizer)
+    return kind.__eq__ is object.__eq__ and kind.__hash__ is object.__hash__
+
+
+def _take_warmed_gigatoken_tokenizer(tokenizer: PreTrainedTokenizerFast) -> Any:
+    """The gigatoken tokenizer ``tokenizer``'s warm-up built, removed so that no later build takes it, where the
+    tokenizer still has the Rust backend and encoding state it was built from; else None."""
+    if not _has_identity_equality(tokenizer):  # never warmed
+        return None
+    warmed = _warmed_gigatoken_tokenizers.pop(tokenizer, None)
+    if warmed is None or warmed[0] is not tokenizer.backend_tokenizer or warmed[1] != _encoding_state(tokenizer):
+        return None
+    return warmed[2]
+
+
 def build_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> GigatokenTextEncoder | None:
     """A :class:`GigatokenTextEncoder` for ``tokenizer``, or None where gigatoken is not installed, the tokenizer has a
-    setting gigatoken does not follow, gigatoken cannot read it, or it gives other ids on a probe."""
+    setting gigatoken does not follow, gigatoken cannot read it, or it gives other ids on a probe. Takes the gigatoken
+    tokenizer :func:`warm_gigatoken_text_encoder` built, whether or not it builds an encoder."""
     if gigatoken is None:
         return None
+    warmed = _take_warmed_gigatoken_tokenizer(tokenizer)
     encoder, refusal = None, _find_text_encoder_refusal(tokenizer)
     if refusal is None:
         try:
-            encoder = GigatokenTextEncoder(tokenizer)
+            encoder = GigatokenTextEncoder(tokenizer, warmed)
+        except OSError:  # a caller's own, a deadline handler's say: gigatoken reads no file here
+            raise
         except Exception as exc:  # gigatoken raises RuntimeError on a model or pre-tokenizer it does not implement
             refusal = f"gigatoken cannot read it ({exc})"
     if encoder is not None and not _is_faithful_on_probes(encoder, tokenizer):
@@ -352,6 +385,25 @@ def build_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> Gigatoke
     if refusal is not None and is_global_main_process():
         logger.info("The text map keeps the HF encode for %s: %s.", tokenizer.name_or_path, refusal)
     return encoder
+
+
+def warm_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> None:
+    """Precompile, for the next :func:`build_gigatoken_text_encoder` of ``tokenizer``, its longest part: gigatoken's
+    own tokenizer, the Rust encoder it makes of the tokenizer's JSON, where gigatoken is installed and refuses no
+    setting of the tokenizer. The caller changes no vocabulary or merge of the tokenizer's model in place before that
+    build: the encoding state does not see them. A tokenizer whose class defines its own equality is not warmed."""
+    if gigatoken is None or not _has_identity_equality(tokenizer) or _find_text_encoder_refusal(tokenizer) is not None:
+        return
+    try:
+        _warmed_gigatoken_tokenizers[tokenizer] = (
+            tokenizer.backend_tokenizer,
+            _encoding_state(tokenizer),
+            gigatoken.Tokenizer(tokenizer),
+        )
+    except OSError:  # a caller's own, a deadline handler's say: gigatoken reads no file here
+        raise
+    except Exception:  # the build meets what gigatoken raises again, and reports it
+        pass
 
 
 def resolve_tokenizer_backend(tokenizer: PreTrainedTokenizer, backend: str) -> PreTrainedTokenizer:

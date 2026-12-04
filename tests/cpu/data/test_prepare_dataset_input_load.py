@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""``run_dataset_preparation`` loads its input in a forked process while it loads the tokenizer, and the bake gets the
-dataset an in-process load gives, mapped from the same Arrow files. The load's error raises in the tool with the load's
-traceback, and so do the death of its process and an input file replaced before the tool reopens it. An error in the
-tool or a signal stops the load at once, which removes its partial output, and no later stop cuts that removal short; a
-load that ignores SIGTERM is killed, a SIGINT the tool ignores leaves the load running, and the tool's own death ends
-the load too. What the load prints is out before the tool goes on, and neither the load's exit nor a thread it leaves
-running holds the tool, stopped or not."""
+"""``run_dataset_preparation`` loads its input in a forked process while it loads the tokenizer and builds ahead the
+longest part of the tokenization's setup, and the bake gets the dataset an in-process load gives, mapped from the same
+Arrow files. The load's error raises in the tool with the load's traceback, and so do the death of its process and an
+input file replaced before the tool reopens it. An error in the tool or a signal stops the load at once, which removes
+its partial output, and no later stop cuts that removal short; a load that ignores SIGTERM is killed, a SIGINT the tool
+ignores leaves the load running, and the tool's own death ends the load too. What the load prints is out before the tool
+goes on, and neither the load's exit nor a thread it leaves running holds the tool, stopped or not."""
 
 import contextlib
 import io
@@ -276,7 +276,13 @@ def _stub_the_tool(tmp_path, monkeypatch, *, source: str = "in", test_size: floa
         allow_cross_document_linear_attention=False,
     )
     config = types.SimpleNamespace(
-        pack_sequences=False, is_vlm=False, model_name_or_path="model", max_length=8, num_shards=1
+        pack_sequences=False,
+        is_vlm=False,
+        model_name_or_path="model",
+        max_length=8,
+        num_shards=1,
+        mode="chat",
+        tokenizer_backend="hf",
     )
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "datasets_cache"))
     monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
@@ -300,6 +306,18 @@ def test_the_input_loads_in_another_process_while_the_tokenizer_loads(tmp_path, 
     row = handed["dataset"]["train"][0]
     assert handed["tokenizer"] and row["met"], "the two loads did not overlap"
     assert row["pid"] != os.getpid()
+
+
+def test_the_tokenization_setup_is_built_ahead_while_the_input_loads(tmp_path, monkeypatch):
+    monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", _input_meeting_the_tokenizer)
+    warmed = []
+    monkeypatch.setattr(
+        prepare_dataset_tool,
+        "warm_tokenization",
+        lambda tokenizer, config: warmed.append((tokenizer, _meet(str(tmp_path), "tokenizer", "input"))),
+    )
+    handed = _bake(tmp_path, monkeypatch)
+    assert warmed == [("tokenizer", True)] and handed["dataset"]["train"][0]["met"], "the setup waited for the input"
 
 
 def test_the_bake_gets_the_dataset_an_in_process_load_gives(tmp_path, monkeypatch):

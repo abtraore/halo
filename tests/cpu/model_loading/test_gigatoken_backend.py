@@ -2,9 +2,12 @@
 """The gigatoken tokenizer backend. Equivalence-probe tests drive a fake backend, so the guard is pinned without the
 optional extra."""
 
+import gc
 import pickle
 import subprocess
 import sys
+import types
+import weakref
 
 import numpy as np
 import pyarrow as pa
@@ -13,11 +16,11 @@ from datasets import Dataset
 from PIL import Image
 from tokenizers import AddedToken, Regex, normalizers, pre_tokenizers
 from tokenizers import Tokenizer as RustTokenizer
-from tokenizers.models import BPE
+from tokenizers.models import BPE, WordLevel
 
-from halo.data.pipeline.text_rows import build_text_batch_processor
+from halo.data.pipeline.text_rows import build_text_batch_processor, warm_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.data.preprocessed.tokenization import tokenize_dataset, warm_tokenization
 from halo.distributed.tensor_parallel.hf_plan import is_input_embedding_tp_sharded
 from halo.model_loading import tokenizer_backend as tb
 from halo.model_loading.tokenizer_backend import (
@@ -193,18 +196,20 @@ class _FakeGigatoken:
     gigatoken builds its own tables, so a token added to the tokenizer later reaches it only through a rebuild, and
     returns uint32 ids as gigatoken does. ``corrupt_encode(text, ids, previous)`` alters ``encode``'s ids for a text
     given the text encoded just before it, as a pretoken cache would; ``refuse`` raises at construction, as gigatoken
-    does for a pre-tokenizer it does not implement."""
+    does for a pre-tokenizer it does not implement. ``built`` counts the tokenizers it built."""
 
     def __init__(self, corrupt=None, corrupt_encode=None, refuse=False):
         self._corrupt = corrupt
         self._corrupt_encode = corrupt_encode
         self.encoded = []
+        self.built = 0
         outer = self
 
         class Tokenizer:
             def __init__(self, hf):
                 if refuse:
                     raise RuntimeError("Unknown pre_tokenizer Split regexes")
+                outer.built += 1
                 self._hf = hf
                 self._copy = RustTokenizer.from_str(hf.backend_tokenizer.to_str())
                 self._copy.no_truncation()
@@ -319,6 +324,14 @@ def _rows(encoded):
 
 def _set_backend(tokenizer, part, value):
     setattr(tokenizer.backend_tokenizer, part, value)
+
+
+def _swap_word_ids(tokenizer, first, second):
+    """Replace the model in place by one of the same type, size and options with two words' ids swapped: the same
+    encoding state, as no probe holds either word."""
+    vocab = tokenizer.backend_tokenizer.get_vocab(with_added_tokens=False)
+    vocab[first], vocab[second] = vocab[second], vocab[first]
+    tokenizer.backend_tokenizer.model = WordLevel(vocab, unk_token="<unk>")
 
 
 def test_the_text_encoder_is_built_where_gigatoken_matches_every_probe(monkeypatch):
@@ -506,6 +519,127 @@ def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkey
     assert not changed.is_built_for(changed_tokenizer)
 
 
+def test_only_the_next_text_encoder_build_takes_the_gigatoken_tokenizer_built_ahead(monkeypatch):
+    """A later build reads the tokenizer anew, so a model replaced in place after the first build reaches its ids."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    first = tb.build_gigatoken_text_encoder(tokenizer)
+    assert fake.built == 1 and _rows(first(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    _swap_word_ids(tokenizer, "f", "g")
+    second = tb.build_gigatoken_text_encoder(tokenizer)
+    assert _rows(second(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+    assert fake.built == 2
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(lambda tokenizer: tokenizer.add_tokens(["c d"]), id="added-token"),
+        pytest.param(
+            lambda tokenizer: tokenizer.add_special_tokens({"additional_special_tokens": ["c"]}),
+            id="vocabulary-word-made-special",
+        ),
+        pytest.param(
+            lambda tokenizer: setattr(tokenizer, "_tokenizer", _tokenizer(tuple(reversed(_WORDS))).backend_tokenizer),
+            id="backend-of-the-same-shape",
+        ),
+    ],
+)
+def test_a_tokenizer_changed_after_the_warm_up_gets_another_gigatoken_tokenizer(monkeypatch, change):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    change(tokenizer)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert fake.built == 2 and encoder is not None
+    assert _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+
+
+def test_a_refused_build_drops_the_gigatoken_tokenizer_built_ahead(monkeypatch):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    tokenizer.split_special_tokens = True
+    assert tb.build_gigatoken_text_encoder(tokenizer) is None
+    tokenizer.split_special_tokens = False
+    _swap_word_ids(tokenizer, "f", "g")
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+
+
+@pytest.mark.parametrize(
+    "equality",
+    [
+        pytest.param({"__hash__": None}, id="unhashable"),
+        pytest.param(
+            {"__eq__": lambda self, other: np.array([True, False]), "__hash__": object.__hash__}, id="array-equality"
+        ),
+    ],
+)
+def test_a_tokenizer_with_its_own_equality_is_not_warmed_and_still_gets_a_text_encoder(monkeypatch, equality):
+    """Remote code may define them, and a weak dictionary keyed by the tokenizer would call them. Another tokenizer's
+    warm-up keeps the dictionary from being empty, where a lookup returns before it hashes the key."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    warmed = _tokenizer()
+    tb.warm_gigatoken_text_encoder(warmed)
+    tokenizer = _tokenizer()
+    tokenizer.__class__ = type("_OwnEquality", (type(tokenizer),), equality)
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    assert fake.built == 1, "the warm-up built for a tokenizer with its own equality"
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None and _rows(encoder(_TEXTS)) == _hf_ids(tokenizer, _TEXTS)
+
+
+def _time_out(*args):
+    raise TimeoutError("the caller's deadline passed")
+
+
+class _TimedOutComponent:
+    def __getstate__(self):
+        _time_out()
+
+
+@pytest.mark.parametrize("step", ["warm_gigatoken_text_encoder", "build_gigatoken_text_encoder"])
+def test_a_callers_oserror_while_gigatoken_builds_is_raised(monkeypatch, step):
+    """A deadline's handler may raise one while gigatoken builds, where the warm-up leaves gigatoken's own errors to
+    the build and the build turns them into a refusal: the caller's deadline must still end the bake."""
+    fake = _FakeGigatoken()
+    fake.Tokenizer = _time_out
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    with pytest.raises(TimeoutError):
+        getattr(tb, step)(_tokenizer())
+
+
+def test_a_callers_oserror_while_the_encoding_state_is_read_is_raised():
+    """The state reads only tokenizers' refusal of a custom component as no state."""
+    backend = types.SimpleNamespace(normalizer=_TimedOutComponent(), pre_tokenizer=None)
+    with pytest.raises(TimeoutError):
+        tb._encoding_state(types.SimpleNamespace(backend_tokenizer=backend))
+
+
+def test_the_warm_up_leaves_what_gigatoken_raises_to_the_build(monkeypatch, caplog):
+    monkeypatch.setattr(tb, "gigatoken", _FakeGigatoken(refuse=True))
+    tokenizer = _tokenizer()
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    with caplog.at_level("INFO", logger=tb.__name__):
+        assert tb.build_gigatoken_text_encoder(tokenizer) is None
+    assert "gigatoken cannot read it" in caplog.text
+
+
+def test_no_warm_up_for_a_setting_gigatoken_does_not_follow(monkeypatch):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    tokenizer.split_special_tokens = True
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    assert fake.built == 0
+
+
 @pytest.mark.parametrize(
     ("append_eos", "truncate"), [(True, True), (True, False), (False, True)], ids=["eos-capped", "eos-uncut", "no-eos"]
 )
@@ -568,6 +702,48 @@ def test_a_tokenizer_changed_after_the_processor_was_built_leaves_gigatoken(monk
     assert _hf_ids(tokenizer, _TEXTS) != [fake.Tokenizer(_tokenizer()).encode(text).tolist() for text in _TEXTS]
 
 
+def test_the_text_bake_takes_the_gigatoken_tokenizer_built_ahead_of_it(monkeypatch):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    config = PreprocessingConfig(
+        model_name_or_path=MODEL_NAME, max_length=64, mode="text", append_eos=False, num_proc=1
+    )
+    warm_tokenization(tokenizer, config)
+    assert fake.built == 1
+    tokenized = tokenize_dataset(Dataset.from_dict({"text": _TEXTS}), tokenizer, config)
+    assert fake.built == 1, "the text map built a gigatoken tokenizer of its own"
+    assert tokenized["input_ids"] == _hf_ids(tokenizer, _TEXTS)
+
+
+def test_no_warm_up_for_a_text_map_encoding_through_the_tokenizer_s_own_call(monkeypatch):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+
+    class _OwnCall(type(tokenizer)):
+        def __call__(self, *args, **kwargs):
+            return super().__call__(*args, **kwargs)
+
+    tokenizer.__class__ = _OwnCall
+    warm_text_batch_processor(tokenizer)
+    assert fake.built == 0
+
+
+@pytest.mark.parametrize(
+    ("mode", "backend", "built"),
+    [("text", "hf", 1), ("chat", "hf", 0), ("text", "gigatoken", 0)],
+    ids=["text-map", "chat-map", "gigatoken-backend"],
+)
+def test_the_tokenization_warm_up_builds_only_what_the_text_map_takes(monkeypatch, mode, backend, built):
+    """Under the gigatoken backend the text map encodes through that backend's proxy, not the text encoder."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    config = PreprocessingConfig(model_name_or_path=MODEL_NAME, max_length=64, mode=mode, tokenizer_backend=backend)
+    warm_tokenization(_tokenizer(), config)
+    assert fake.built == built
+
+
 def test_the_real_text_encoder_matches_the_tokenizer():
     pytest.importorskip("gigatoken")
     tokenizer = load_cached_tokenizer(INKLING_SMALL)
@@ -602,6 +778,18 @@ def test_the_real_text_encoder_never_imports_awkward():
     )
     run = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
     assert run.returncode == 0, run.stderr[-2000:]
+
+
+def test_the_real_warm_up_keeps_no_tokenizer_alive():
+    """gigatoken's tokenizer holds no reference to the tokenizer it was built from: the weak dictionary lets it go."""
+    pytest.importorskip("gigatoken")
+    tokenizer = load_cached_tokenizer(INKLING_SMALL)
+    tb.warm_gigatoken_text_encoder(tokenizer)
+    assert tokenizer in tb._warmed_gigatoken_tokenizers
+    dropped = weakref.ref(tokenizer)
+    del tokenizer
+    gc.collect()
+    assert dropped() is None
 
 
 def test_a_real_nfc_tokenizer_keeps_the_hf_encode(caplog):

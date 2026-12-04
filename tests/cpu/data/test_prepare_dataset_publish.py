@@ -74,6 +74,7 @@ def _stub_main(monkeypatch, tmp_path, output: str, preprocess, overwrite: bool =
     monkeypatch.setattr(prepare_dataset_tool, "PartialState", lambda: types.SimpleNamespace(num_processes=1))
     monkeypatch.setattr(prepare_dataset, "parse_args", lambda: (args, config))
     monkeypatch.setattr(prepare_dataset_tool, "load_tokenizer", lambda config: object())
+    monkeypatch.setattr(prepare_dataset_tool, "warm_tokenization", lambda tokenizer, config: None)
     monkeypatch.setattr(prepare_dataset_tool, "load_input_dataset", lambda args: DatasetDict())
     monkeypatch.setattr(prepare_dataset_tool, "require_declared_columns", lambda *a: None)
     monkeypatch.setattr(prepare_dataset_tool, "preprocess_dataset", preprocess)

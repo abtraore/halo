@@ -24,8 +24,8 @@ _SCRIPT = REPO_ROOT / "scripts/before_training/prepare_dataset.py"
 # A real fast tokenizer built in-process, so the unstubbed run needs no download: one id per word.
 _WORDS = ("doc", *(str(i) for i in range(32)))
 
-# Runs in a subprocess: stub only the tokenizer load and preprocessing. Reaching the stubbed preprocess proves the load
-# ran; the stubbed load reports whether a rejection came before the input was fetched.
+# Runs in a subprocess: stub only the tokenizer load, its warm-up and preprocessing. Reaching the stubbed preprocess
+# proves the load ran; the stubbed load reports whether a rejection came before the input was fetched.
 _DRIVER = """
 import sys, traceback, types
 
@@ -39,7 +39,8 @@ class _ReachedPreprocess(Exception):
     pass
 
 
-prepare_dataset_tool.load_tokenizer = lambda args: object()  # never used (preprocess is stubbed) — avoids any download
+prepare_dataset_tool.load_tokenizer = lambda args: object()  # no download: the warm-up and preprocess are stubbed
+prepare_dataset_tool.warm_tokenization = lambda tokenizer, config: None
 prepare_dataset_tool.AutoConfig = types.SimpleNamespace(
     from_pretrained=lambda *args, **kwargs: types.SimpleNamespace(model_type="qwen3")
 )

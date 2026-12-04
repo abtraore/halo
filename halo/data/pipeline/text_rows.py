@@ -24,7 +24,11 @@ from halo.data.conversation import (
     resolve_json_value,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
-from halo.model_loading.tokenizer_backend import GigatokenTextEncoder, build_gigatoken_text_encoder
+from halo.model_loading.tokenizer_backend import (
+    GigatokenTextEncoder,
+    build_gigatoken_text_encoder,
+    warm_gigatoken_text_encoder,
+)
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.ranks import is_global_main_process
 
@@ -331,3 +335,10 @@ def build_text_batch_processor(
     return functools.partial(
         _process_text_batch, tokenizer=tokenizer, text_field=text_field, cap=cap, eos=eos, text_encoder=text_encoder
     )
+
+
+def warm_text_batch_processor(tokenizer: PreTrainedTokenizer) -> None:
+    """Precompile the longest part of the next :func:`build_text_batch_processor` for ``tokenizer``, its gigatoken
+    encoder's own tokenizer, on the terms of :func:`warm_gigatoken_text_encoder`."""
+    if _batch_encoding(tokenizer) == "backend":
+        warm_gigatoken_text_encoder(tokenizer)

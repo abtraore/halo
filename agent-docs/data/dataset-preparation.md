@@ -265,9 +265,10 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-The input then loads in a forked process while the tool loads the tokenizer or processor: on a local input both loads
-hold the GIL for most of their time, so threads would run them one after the other. The reference kit's 100,000-row
-Parquet sample loads in 0.64 s beside a 0.5 s tokenizer load. A dataset that maps its Arrow files comes back as their
+The input then loads in a forked process while the tool loads the tokenizer or processor and, for a text bake, builds
+the text map's gigatoken tokenizer (`warm_tokenization`): on a local input both sides hold the GIL for most of their
+time, so threads would run them one after the other. The reference kit's 100,000-row Parquet sample loads in 0.72 s
+beside a 0.44 s tokenizer load and a 0.37 s gigatoken build. A dataset that maps its Arrow files comes back as their
 paths, not as a copy of its rows, and the tool refuses it if one of those files changes on disk between the end of the
 load and the tool reopening it. Otherwise the input must stay unchanged while it loads, as for any `datasets` load. The
 forked load opens its own connections: huggingface_hub drops its client in a forked child, fsspec keeps its filesystems
@@ -337,9 +338,11 @@ tokenizer's own call on every equivalence probe and on every added token inside 
 encodes them, in order and again in reverse, so that each also follows the others in gigatoken's pretoken cache
 (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once before the map,
 so forked workers inherit it, and each worker encodes one text at a time on its own thread: gigatoken's batch encode
-returns an awkward array, and importing awkward costs a bake more than batching saves. The encoder returns each text's
-id count and all the ids as two arrays, and the map cuts, ends and writes the rows on those arrays, so no id gigatoken
-gives becomes a Python object.
+returns an awkward array, and importing awkward costs a bake more than batching saves. `prepare_dataset.py` builds
+gigatoken's own tokenizer, the longest part of that build, while its input loads, and the next encoder built for the
+tokenizer takes it where the Rust backend and encoding state are still those it was built from. The encoder returns each
+text's id count and all the ids as two arrays, and the map cuts, ends and writes the rows on those arrays, so no id
+gigatoken gives becomes a Python object.
 
 The HF encode stays where the two could part:
 

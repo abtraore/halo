@@ -32,6 +32,7 @@ from halo.data.pipeline.text_rows import (
     build_text_batch_processor,
     text_render_kwargs,
     text_row_costs,
+    warm_text_batch_processor,
 )
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -284,6 +285,14 @@ def tokenize_dataset(
     tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
+
+
+def warm_tokenization(tokenizer: PreTrainedTokenizer, config: PreprocessingConfig) -> None:
+    """Precompile the longest part of what the next :func:`tokenize_dataset` sets up for ``config``, the text map's
+    gigatoken tokenizer, on the terms of :func:`warm_gigatoken_text_encoder`. Under the gigatoken backend the map
+    encodes through that backend's proxy."""
+    if config.mode == "text" and config.tokenizer_backend == "hf":
+        warm_text_batch_processor(tokenizer)
 
 
 def _vision_columns(result: Any) -> dict[str, Any]:

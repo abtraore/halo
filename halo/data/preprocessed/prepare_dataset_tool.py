@@ -30,6 +30,7 @@ from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.tokenization import warm_tokenization
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
@@ -122,6 +123,16 @@ def load_vlm_processor(config: PreprocessingConfig):
     logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
 
     return processor
+
+
+def _load_tokenizer_or_processor(config: PreprocessingConfig) -> Any:
+    """The bake's VLM processor, or its tokenizer with the longest part of the tokenization's setup built ahead
+    (:func:`warm_tokenization`)."""
+    if config.is_vlm:
+        return load_vlm_processor(config)
+    tokenizer = load_tokenizer(config)
+    warm_tokenization(tokenizer, config)
+    return tokenizer
 
 
 def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
@@ -486,9 +497,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         # A process, not a thread: on a local input both loads hold the GIL for most of their time.
-        tokenizer_or_processor, dataset = _load_input_alongside(
-            args, lambda: load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        )
+        tokenizer_or_processor, dataset = _load_input_alongside(args, lambda: _load_tokenizer_or_processor(config))
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
