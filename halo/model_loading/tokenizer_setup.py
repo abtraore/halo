@@ -9,7 +9,15 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from jinja2 import TemplateError
-from transformers import AutoProcessor, AutoTokenizer, PreTrainedModel, PreTrainedTokenizer, PreTrainedTokenizerBase
+from tokenizers.models import BPE, WordLevel, WordPiece
+from transformers import (
+    AutoProcessor,
+    AutoTokenizer,
+    PreTrainedModel,
+    PreTrainedTokenizer,
+    PreTrainedTokenizerBase,
+    PreTrainedTokenizerFast,
+)
 from transformers.utils import cached_file
 
 from halo.model_loading.tokenizer_backend import resolve_tokenizer_backend
@@ -85,6 +93,24 @@ def load_processing_class(path: str, *, trust_remote_code: bool = False, revisio
 def resolve_tokenizer(processing_class):
     """Unwrap a VLM processor to its tokenizer; a plain tokenizer passes through."""
     return getattr(processing_class, "tokenizer", processing_class)
+
+
+def resolve_vocabulary_size(tokenizer: PreTrainedTokenizerBase) -> int:
+    """``len(tokenizer)``: the model's tokens and the added tokens the model does not hold. A fast tokenizer's ``len``
+    builds a string for every token to count them, 0.03 s at 200k tokens, so where its model counts a token map this
+    takes that count and looks up the added tokens alone. It reads them by id, one per id: an added token that shares
+    its id with a model token added after it, which only a model with gaps in its ids or one replaced in place allows,
+    leaves this count but stays in ``len``'s."""
+    if type(tokenizer).__len__ is not PreTrainedTokenizerFast.__len__:
+        return len(tokenizer)
+    backend = tokenizer.backend_tokenizer
+    # These models count their token map; Unigram counts its piece list, which can hold a piece twice.
+    if not isinstance(backend.model, (BPE, WordLevel, WordPiece)):
+        return len(tokenizer)
+    added = backend.get_added_tokens_decoder().values()
+    return backend.get_vocab_size(with_added_tokens=False) + sum(
+        backend.model.token_to_id(token.content) is None for token in added
+    )
 
 
 def resolve_peft_processing_class(adapter_processor, base_processor, *, text_only: bool):

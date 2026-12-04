@@ -28,7 +28,7 @@ from halo.data.sources.paths import (
 )
 from halo.data.sources.s3_dataset_store import read_control_json_with_cache
 from halo.model_loading.tokenizer_backend import TokenizerBackend
-from halo.model_loading.tokenizer_setup import load_chat_template, resolve_tokenizer
+from halo.model_loading.tokenizer_setup import load_chat_template, resolve_tokenizer, resolve_vocabulary_size
 
 logger = logging.getLogger(__name__)
 
@@ -591,7 +591,7 @@ def verify_preprocessed_dataset(
     if render_args is not None:
         _verify_render_knobs(metadata, render_args)
     if run_processing_class is not None:
-        run_vocab_size = len(resolve_tokenizer(run_processing_class))
+        run_vocab_size = resolve_vocabulary_size(resolve_tokenizer(run_processing_class))
         if run_vocab_size != metadata.tokenizer_vocab_size:
             raise ValueError(
                 f"The preprocessed rows were tokenized with a {metadata.tokenizer_vocab_size}-token vocabulary "

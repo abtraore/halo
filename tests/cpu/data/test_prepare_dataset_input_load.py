@@ -5,8 +5,8 @@ Arrow files. The load's error raises in the tool with the load's traceback, and 
 input file replaced before the tool reopens it. An error in the tool or a signal stops the load at once, which removes
 its partial output, and no later stop cuts that removal short; a load that ignores SIGTERM is killed, a SIGINT the tool
 ignores leaves the load running, and the tool's own death ends the load too. What the load prints is out before the tool
-goes on, and neither the load's exit nor a thread it leaves running holds the tool, stopped or not. No tokenizer or
-processor load counts the vocabulary: the bake counts it once, for its metadata, and its summary logs that count."""
+goes on, and neither the load's exit nor a thread it leaves running holds the tool, stopped or not. Neither a tokenizer
+or processor load nor the bake builds the vocabulary to count it, and the bake's summary logs the count."""
 
 import contextlib
 import io
@@ -325,9 +325,9 @@ def test_the_tokenization_setup_is_built_ahead_while_the_input_loads(tmp_path, m
     assert warmed == [("tokenizer", True)] and handed["dataset"]["train"][0]["met"], "the setup waited for the input"
 
 
-def test_the_bake_counts_the_vocabulary_once_after_the_tokenizer_load(tmp_path, monkeypatch, caplog):
-    """Counting a fast tokenizer's vocabulary builds all of it, about 0.04 s on Inkling 2's: neither the tokenizer
-    load nor a VLM processor's load counts it, the metadata does, and the summary logs that count."""
+def test_the_bake_counts_the_vocabulary_without_building_it(tmp_path, monkeypatch, caplog):
+    """A fast tokenizer's ``len`` builds a string for every token to count them, about 0.03 s on Inkling 2's: neither
+    the tokenizer load, a VLM processor's load nor the bake calls it, and the summary logs the count."""
     model = str(tmp_path / "model")
     word_level_tokenizer(("doc", "one", "two")).save_pretrained(model)
     counts = []
@@ -348,7 +348,7 @@ def test_the_bake_counts_the_vocabulary_once_after_the_tokenizer_load(tmp_path, 
     dataset = DatasetDict({"train": Dataset.from_dict({"text": ["doc one", "two doc"]})})
     with caplog.at_level(logging.INFO, logger=prepare_dataset_tool.__name__):
         prepare_dataset_tool.bake(dataset, tokenizer, config, str(tmp_path / "out"), str(tmp_path / "scratch"))
-    assert counts == [5], f"the bake counted the vocabulary {len(counts)} times"
+    assert counts == [], "the bake built the vocabulary to count it"
     assert "Tokenizer vocab size: 5" in caplog.text
 
 
