@@ -283,6 +283,13 @@ returns at once. The wait it saves depends on the disk: 0.25 to 0.46 s per worke
 bake on an ext4 disk 94% full, in its map and again in its pack. XFS writes nothing back for an empty file truncated
 again, so there the patch changes nothing.
 
+A coordinated operation that maps in workers freezes every object of its process (`gc.freeze`) until it returns, so a
+collection in a forked worker walks only the objects the worker made. A full collection there would walk all the
+objects it inherited and write to each one's header, copying every page they sit on. A worker forked while the parent's
+collector is close to a full collection runs one within its first batches: in the reference kit's text bake, each of
+the 16 map workers then spent 0.32 to 0.45 s on it. Only the outermost of nested operations unfreezes, which returns
+every frozen object to the oldest generation.
+
 `--mode text` tokenizes each map batch of documents in one tokenizer call (`build_text_batch_processor`,
 `halo/data/pipeline/text_rows.py`), with the ids one call per document gives, and writes no row for a document with
 no text or none the tokenizer reads, so a text bake runs no filter after its map. Each batch returns as an Arrow table, its all-ones attention mask built

@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import gc
 import inspect
 import logging
 import os
@@ -61,6 +62,8 @@ _scratch_cache_dir: str | None = None
 # Every live multi-worker map callable by its cache name: a worker forked while its map runs finds it here. Weak, so an
 # entry leaves with its map.
 _live_map_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+# How many :func:`_parent_objects_frozen` blocks are open: only the outermost one unfreezes.
+_frozen_depth = 0
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -414,6 +417,23 @@ def patch_datasets_writer_reopen() -> None:
     ArrowWriter.__init__ = appending_to_an_empty_file
 
 
+@contextlib.contextmanager
+def _parent_objects_frozen():
+    """Every object alive on entry sits in gc's permanent generation until the outermost such block exits, where no
+    collection walks it, so a map worker forked inside never walks the objects it shares with this process: a full
+    collection there writes to each one's header, copying every page they sit on. That exit returns every frozen
+    object to the oldest generation."""
+    global _frozen_depth
+    gc.freeze()
+    _frozen_depth += 1
+    try:
+        yield
+    finally:
+        _frozen_depth -= 1
+        if not _frozen_depth:
+            gc.unfreeze()
+
+
 def coordinated_dataset_operation(
     operation_fn: Callable,
     dataset: Dataset | DatasetDict,
@@ -441,7 +461,8 @@ def coordinated_dataset_operation(
     else:
         operation_kwargs["cache_file_name"] = os.path.join(cache_dir, cache_file_name)
 
-    result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
+    with _parent_objects_frozen() if effective_num_proc else contextlib.nullcontext():
+        result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.
     if isinstance(dataset, DatasetDict):
