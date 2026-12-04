@@ -6,15 +6,18 @@ though HF's ``_fingerprint`` diverges across ranks after the upstream map+filter
 from __future__ import annotations
 
 import os
+import random
 import tempfile
 from typing import get_args
 
 import numpy as np
+import pyarrow as pa
 import pytest
 from datasets import Dataset
-from trl.data_utils import pack_dataset
+from trl.data_utils import _pack_bfd, pack_dataset
 
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
+from halo.data.pipeline import coordinated_map
+from halo.data.pipeline.coordinated_map import _TRL_PACKERS, _pack_bfd_by_lengths, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -128,6 +131,58 @@ def test_the_pack_is_trls_single_process_pack_at_any_worker_count(documents, tmp
         assert packed.format["type"] == reference.format["type"], f"{strategy} at num_proc={num_proc}: {packed.format}"
 
 
+def _random_batch(rng: random.Random) -> tuple[pa.Table, int]:
+    """A batch as datasets hands a map one, with a length to pack it to: a few rows or most of a full batch, rows
+    empty, null, tied and over the length, or now and then only empty and null ones, a second list column of another
+    width, plain or large lists, sliced out of a longer table in one chunk or two."""
+    seq_length = rng.choice([1, 2, 3, 5, 8, 16, 64])
+    rows = coordinated_map._MAP_BATCH_ROWS if rng.random() < 0.1 else rng.randint(1, 60)
+    lengths = [
+        rng.choice([0, 1, 2, 3, seq_length, seq_length + 1, 2 * seq_length + 1, rng.randint(0, 3 * seq_length)])
+        for _ in range(rows)
+    ]
+    if rng.random() < 0.05:
+        lengths = [0] * rows
+    ids = [[rng.randint(0, 99) for _ in range(length)] for length in lengths]
+    large = rng.random() < 0.3
+    batch = pa.table(
+        {
+            "input_ids": pa.array(
+                [None if not row and rng.random() < 0.3 else row for row in ids],
+                type=pa.large_list(pa.int64()) if large else pa.list_(pa.int32()),
+            ),
+            "labels": pa.array(
+                [[-token for token in row] for row in ids],
+                type=pa.large_list(pa.int64()) if large else pa.list_(pa.int64()),
+            ),
+        }
+    ).slice(rng.randint(0, len(lengths) // 3))
+    if rng.random() < 0.5:  # its lists start past the first value of their buffers
+        return batch, seq_length
+    half = len(batch) // 2
+    chunks = [*batch.slice(0, half).to_batches(), *batch.slice(half).to_batches()]
+    return pa.Table.from_batches(chunks, schema=batch.schema), seq_length
+
+
+@pytest.mark.parametrize("overflow", ["truncate", "split"])
+def test_bfd_packs_trls_rows_from_the_row_lengths(overflow):
+    """TRL's own packer gives the rows, bins, ``seq_lengths`` and types. Where a batch holds no non-empty row, TRL's
+    take of no row raises, and the batch packs to no row."""
+    rng, without_rows = random.Random(0), 0
+    for case in range(300):
+        batch, seq_length = _random_batch(rng)
+        packed = _pack_bfd_by_lengths(batch, seq_length, overflow)
+        try:
+            expected = _pack_bfd(batch, seq_length, overflow)
+        except pa.ArrowNotImplementedError:
+            assert len(packed) == 0 and packed.column_names == [*batch.column_names, "seq_lengths"], f"case {case}"
+            without_rows += 1
+            continue
+        assert packed.schema == expected.schema, f"case {case}: {packed.schema} against TRL's {expected.schema}"
+        assert packed.equals(expected), f"case {case}: {packed.to_pydict()} against TRL's {expected.to_pydict()}"
+    assert 0 < without_rows < 300, "control: some batches, not all, must hold no non-empty row"
+
+
 def test_wrapped_rows_carry_the_lengths_of_their_documents(documents, tmp_path, monkeypatch):
     """Each row's ``seq_lengths`` sum to its length and cut the row exactly where its source documents end, so the
     packing collator isolates them."""
@@ -195,6 +250,14 @@ def test_the_pack_runs_exactly_the_strategies_a_bake_accepts():
 def test_an_unknown_strategy_is_refused_by_name(documents):
     with pytest.raises(ValueError, match="best_fit"):
         coordinated_pack(documents, _SEQ_LENGTH, "best_fit")
+
+
+@pytest.mark.parametrize("seq_length", [0, -1])
+@pytest.mark.parametrize("strategy", sorted(_TRL_PACKERS))
+def test_a_length_under_one_token_is_refused(documents, strategy, seq_length):
+    """Refused before any packer runs: one would write rows of no token, the others raise from their arithmetic."""
+    with pytest.raises(ValueError, match=f"seq_length {seq_length}: a packed row holds at least one token"):
+        coordinated_pack(documents, seq_length, strategy)
 
 
 if __name__ == "__main__":

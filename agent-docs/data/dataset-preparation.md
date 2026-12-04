@@ -384,9 +384,12 @@ predicate judges apart from lists, take `is_valid_example` row by row; on token 
 much.
 
 The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
-`attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
-holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
+packs whole batches and the artifact holds the same rows at any worker count. `bfd` and `bfd_split` bin a batch as
+TRL's `_pack_bfd` does, from its row lengths alone, finding each row's bin by bisection where TRL walks a segment tree
+in Python, and gather each column's ids once in bin order, where TRL copies every list on its filter, its cut and its
+take. On the reference kit's FineWeb rows at `max_length` 4096, a 1000-row batch packs in 1.8 ms instead of 7.9 ms,
+into the same rows. Packed rows store no `attention_mask` (the packing collator builds its own and drops it), so a
+packed full-sequence text artifact holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
 Hub and S3 `--overwrite` both delete the marker first and re-upload it after the payload, so an
 interrupted upload reads as raw (a loud failure) instead of as a silently truncated preprocessed

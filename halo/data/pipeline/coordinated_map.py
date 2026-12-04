@@ -1,6 +1,7 @@
 """Rank-coordinated dataset map, filter, whole-dataset transform and pack: the load rank runs each operation to a
 deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` to a directory all ranks share."""
 
+import bisect
 import contextlib
 import functools
 import gc
@@ -13,6 +14,7 @@ import traceback
 import types
 import uuid
 import weakref
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterator
 from queue import Empty
 from typing import Any
@@ -30,7 +32,7 @@ from datasets.utils import py_utils as hf_py_utils
 from fsspec.core import url_to_fs
 from fsspec.implementations.local import LocalFileSystem
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _pack_bfd, _pack_wrapped
+from trl.data_utils import _check_if_columns_can_be_packed, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
@@ -88,9 +90,76 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     return packed.append_column("seq_lengths", lengths)
 
 
+def _bfd_bins(lengths: list[int], seq_length: int) -> tuple[list[int], list[int], list[int]]:
+    """TRL's best-fit-decreasing bins of items of ``lengths``, each at most ``seq_length``: longest first, ties in
+    order, each into the bin whose free space holds it most tightly, the oldest of those, or else into a new bin. The
+    items in bin order, then each bin's item count and total length. TRL searches a segment tree over every length in
+    Python; a bisection of the sorted spaces searches in C."""
+    spaces = [seq_length]  # each free space some bin has, ascending, and last a new bin's
+    bins_by_space: defaultdict[int, deque[int]] = defaultdict(deque)
+    members: list[list[int]] = []
+    totals: list[int] = []
+    for item in sorted(range(len(lengths)), key=lengths.__getitem__, reverse=True):
+        length = lengths[item]
+        at = bisect.bisect_left(spaces, length)
+        space = spaces[at]
+        if space < seq_length:
+            bins = bins_by_space[space]
+            index = bins.popleft()
+            if not bins:
+                del spaces[at]
+        else:
+            index = len(members)
+            members.append([])
+            totals.append(0)
+        members[index].append(item)
+        totals[index] += length
+        space -= length
+        bins = bins_by_space[space]
+        bins.append(index)
+        if space and len(bins) == 1:  # the first bin with this space; a full bin takes no item
+            bisect.insort(spaces, space)
+    return [item for items in members for item in items], [len(items) for items in members], totals
+
+
+def _pack_bfd_by_lengths(examples: pa.Table, seq_length: int, on_seq_length_overflow: str) -> pa.Table:
+    """TRL's ``_pack_bfd``: its rows, bins and ``seq_lengths``, binned from the row lengths and each column gathered
+    once in bin order, where TRL copies every list on its filter, cut and take. A batch with no non-empty row packs to
+    no row, where TRL's take raises."""
+    columns = [column.chunks[0] for column in examples.combine_chunks().columns]
+    _check_if_columns_can_be_packed(columns)
+    lengths = pc.fill_null(pc.list_value_length(columns[0]), 0)
+    length_type = lengths.type
+    lengths = lengths.to_numpy().astype(np.int64)
+    # Positions in the whole child array, which ``values`` returns whatever the array's own offset.
+    starts = columns[0].offsets.to_numpy()[:-1].astype(np.int64)
+    kept = lengths > 0  # TRL drops the empty and null rows
+    starts, lengths = starts[kept], lengths[kept]
+    if on_seq_length_overflow == "truncate":
+        lengths = np.minimum(lengths, seq_length)
+    elif on_seq_length_overflow == "split":
+        pieces = -(-lengths // seq_length)
+        piece = np.arange(pieces.sum()) - np.repeat(np.cumsum(pieces) - pieces, pieces)
+        starts = np.repeat(starts, pieces) + piece * seq_length
+        lengths = np.minimum(np.repeat(lengths, pieces) - piece * seq_length, seq_length)
+    else:
+        raise ValueError(f"Invalid on_seq_length_overflow {on_seq_length_overflow!r}: TRL's is 'truncate' or 'split'.")
+    order, counts, totals = _bfd_bins(lengths.tolist(), seq_length)
+    order = np.asarray(order, dtype=np.int64)
+    starts, lengths = starts[order], lengths[order]
+    positions = pa.array(np.arange(lengths.sum()) + np.repeat(starts - np.cumsum(lengths) + lengths, lengths))
+    offsets = np.cumsum([0, *totals])
+    packed = [
+        type(column).from_arrays(offsets.astype(column.offsets.type.to_pandas_dtype()), column.values.take(positions))
+        for column in columns
+    ]
+    seq_lengths = pa.ListArray.from_arrays(np.cumsum([0, *counts], dtype=np.int32), pa.array(lengths, length_type))
+    return pa.Table.from_arrays([*packed, seq_lengths], names=[*examples.column_names, "seq_lengths"])
+
+
 _TRL_PACKERS = {
-    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
-    "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
+    "bfd": functools.partial(_pack_bfd_by_lengths, on_seq_length_overflow="truncate"),
+    "bfd_split": functools.partial(_pack_bfd_by_lengths, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
 
@@ -776,6 +845,11 @@ def coordinated_pack(
     the packing collator builds its own and drops it."""
     if strategy not in _TRL_PACKERS:
         raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if seq_length < 1:
+        raise ValueError(
+            f"Cannot pack the {split} split to seq_length {seq_length}: a packed row holds at least one token. Set "
+            f"max_length to the row's token budget."
+        )
     operation_name = f"packing the {split} split"
     documents = dataset.remove_columns("attention_mask") if "attention_mask" in dataset.column_names else dataset
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
