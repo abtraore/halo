@@ -8,8 +8,11 @@ import gc
 import inspect
 import logging
 import os
+import select
 import shutil
 import stat
+import threading
+import time
 import traceback
 import types
 import uuid
@@ -79,6 +82,8 @@ _scratch_cache_dir: str | None = None
 _live_map_callables: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 # How many :func:`_parent_objects_frozen` blocks are open: only the outermost one unfreezes.
 _frozen_depth = 0
+# The pipe of the open :func:`_results_inherited` block, which the workers of a pool forked inside it inherit.
+_inherited_results = None
 # Each file a save of this process linked (:func:`patch_datasets_save_link`), as :func:`_file_identity` names it: the
 # storage of a dataset that may still be live, and once its block has removed its directory the linked file is its only
 # name.
@@ -526,10 +531,80 @@ class _JobReturned:
     """What a job of :func:`_read_until_every_job_returns` queues after its last result, as it returns or raises."""
 
 
+class _InheritedResults:
+    """The pipe through which the jobs of :func:`_read_until_every_job_returns` on a pool forked inside
+    :func:`_results_inherited` send their results, each as its length and its pickle. A job writes each result whole,
+    under a lock, before it goes on, so every result of a job the pool counts as returned can be read: a queue's own
+    writer thread could still hold some. The reader takes the bytes as they come, so the part of a result that a dying
+    worker left in the pipe holds no read past its timeout. It serves the reads of the process and thread that opened
+    it (``owner``), one at a time (``claimed``), and a job finds it by ``token``."""
+
+    _LENGTH_BYTES = 8
+
+    def __init__(self) -> None:
+        self.token = uuid.uuid4().hex
+        self.owner = (os.getpid(), threading.get_ident())
+        self.claimed = False
+        self._reader, self._writer = os.pipe()
+        self._lock = multiprocess.get_context("fork").Lock()
+        self._readable = select.poll()
+        self._readable.register(self._reader, select.POLLIN)
+        self._received = bytearray()
+
+    def put(self, result) -> None:
+        """Pickled before the write, so a result that cannot cross raises in its job."""
+        data = ForkingPickler.dumps(result)
+        frame = memoryview(len(data).to_bytes(self._LENGTH_BYTES, "big") + data)
+        with self._lock:
+            while frame:
+                frame = frame[os.write(self._writer, frame) :]
+
+    def get(self, timeout: float):
+        deadline = time.monotonic() + timeout
+        while (end := self._whole_result_end()) is None:
+            if not self._readable.poll(max(deadline - time.monotonic(), 0) * 1000):
+                raise Empty
+            # Never the end of the pipe: this process holds a write end until close().
+            self._received += os.read(self._reader, 1 << 16)
+        frame = self._received[self._LENGTH_BYTES : end]
+        del self._received[:end]
+        return ForkingPickler.loads(frame)
+
+    def empty(self) -> bool:
+        """Whether a get would find no result without waiting. Part of one counts as none: once every job has returned,
+        it is what a job whose write broke off left, which nothing will finish."""
+        return self._whole_result_end() is None and not self._readable.poll(0)
+
+    def close(self) -> None:
+        os.close(self._reader)
+        os.close(self._writer)
+
+    def _whole_result_end(self) -> int | None:
+        """Where the first result received whole ends in the buffer, or ``None`` until one is."""
+        if len(self._received) < self._LENGTH_BYTES:
+            return None
+        end = self._LENGTH_BYTES + int.from_bytes(self._received[: self._LENGTH_BYTES], "big")
+        return end if len(self._received) >= end else None
+
+
+def _require_inherited_results(token: str) -> _InheritedResults:
+    """The pipe this worker inherited, when it is the one whose ``token`` the job's read gave it."""
+    if _inherited_results is None or _inherited_results.token != token:
+        raise RuntimeError(
+            "A job of a parallel datasets read runs in a worker forked outside the _results_inherited block whose "
+            "pipe the read takes its results from, so it cannot send them there. Fork the pool inside the block, as "
+            "datasets' map does inside a coordinated operation."
+        )
+    return _inherited_results
+
+
 def _queue_results(queue, func: Callable, kwargs: dict) -> None:
     """A job of :func:`_read_until_every_job_returns`: queue each result of ``func(**kwargs)``, then a
-    :class:`_JobReturned`. An error the pool cannot rebuild in the parent raises as a ``RuntimeError`` holding its
-    traceback: rebuilding it would kill the pool's result handler, and the job would never be ready."""
+    :class:`_JobReturned`, on ``queue``, or on the pipe its worker inherited when ``queue`` is that pipe's token. An
+    error the pool cannot rebuild in the parent raises as a ``RuntimeError`` holding its traceback: rebuilding it would
+    kill the pool's result handler, and the job would never be ready."""
+    if isinstance(queue, str):
+        queue = _require_inherited_results(queue)
     try:
         for result in func(**kwargs):
             queue.put(result)
@@ -560,19 +635,60 @@ def _verify_no_worker_died(pool, workers: set[int]) -> None:
         )
 
 
+@contextlib.contextmanager
+def _results_inherited():
+    """Inside the block, :func:`_read_until_every_job_returns` reads the results of a forked pool from an
+    :class:`_InheritedResults` pipe that the pool's workers inherit, with no manager process to start, call for each
+    result and stop. A job of a pool forked outside the block raises: its worker holds another pipe, or none. A block
+    opened in another thread or process than the open pipe's makes none, as the block that made that pipe closes it on
+    leaving: its reads take a manager's queue."""
+    global _inherited_results
+    held = _inherited_results
+    if held is not None and held.owner != (os.getpid(), threading.get_ident()):
+        yield
+        return
+    results = _inherited_results = _InheritedResults()
+    try:
+        yield
+    finally:
+        results.close()
+        _inherited_results = held
+
+
+@contextlib.contextmanager
+def _result_queue(pool):
+    """Where the jobs of a read on ``pool`` put their results, and what each job takes to find them: the open
+    :func:`_results_inherited` block's pipe, which a job finds by its token, for a read in the thread and process that
+    opened the block while no other read holds it, else a manager's queue, which a job takes as a proxy. Another
+    thread's read could outlive the block, which closes the pipe, and a forked process's would share it. A read that
+    stops early keeps the pipe claimed, as it can leave results, part of one and a held lock in it: the block's later
+    reads take a manager's queue. Its pool takes no other read, which datasets never asks of a pool: workers writing
+    to the pipe would keep the new jobs waiting."""
+    results = _inherited_results
+    if results is not None and not results.claimed and results.owner == (os.getpid(), threading.get_ident()):
+        results.claimed = True
+        yield results, results.token
+        results.claimed = False
+        return
+    with pool._ctx.Manager() as manager:
+        queue = manager.Queue()
+        yield queue, queue
+
+
 def _read_until_every_job_returns(pool, func: Callable, *, kwargs_iterable) -> Iterator:
     """datasets' ``iflatmap_unordered``: every result of ``func`` over each kwargs, as the pool's workers queue them. On
     a forked pool the reads end at the last job's :class:`_JobReturned`, not at a read of the empty queue timing out,
     which ends them only when a marker is missing; a job's error raises once every job has returned, and a dead worker
-    raises at once. Any other pool keeps datasets' reader: its workers and its manager would import this module to
-    rebuild the marker, which costs far more than the wait it saves."""
+    raises at once. Inside a :func:`_results_inherited` block the results come through the pipe the workers inherited,
+    else through a manager's queue. Any other pool keeps datasets' reader: its workers and its manager would import
+    this module to rebuild the marker, which costs far more than the wait it saves. A read that ends with a marker
+    missing, though every job returned, raises: results were lost."""
     if pool._ctx.get_start_method() != "fork":
         yield from hf_py_utils.iflatmap_unordered(pool, func, kwargs_iterable=kwargs_iterable)
         return
     workers = {process.pid for process in pool._pool}
-    with pool._ctx.Manager() as manager:
-        queue = manager.Queue()
-        jobs = [pool.apply_async(_queue_results, (queue, func, kwargs)) for kwargs in kwargs_iterable]
+    with _result_queue(pool) as (queue, named):
+        jobs = [pool.apply_async(_queue_results, (named, func, kwargs)) for kwargs in kwargs_iterable]
         pending = len(jobs)
         while pending:
             try:
@@ -592,6 +708,13 @@ def _read_until_every_job_returns(pool, func: Callable, *, kwargs_iterable) -> I
                 job.wait(_RESULT_POLL_S)
                 _verify_no_worker_died(pool, workers)
             job.get()
+        # A job returns without error only once its marker is queued, so a marker still missing was lost on the way.
+        if pending:
+            raise RuntimeError(
+                f"Every job of a parallel datasets operation returned, yet the end marker of {pending} of them never "
+                "arrived: results were lost between the workers and this process. Run it with num_proc=1 "
+                "(HALO_DATASET_NUM_PROC=1 for Halo's maps), which reads no results from workers."
+            )
 
 
 def patch_datasets_result_wait() -> None:
@@ -780,7 +903,10 @@ def coordinated_dataset_operation(
     else:
         operation_kwargs["cache_file_name"] = os.path.join(cache_dir, cache_file_name)
 
-    with _parent_objects_frozen() if effective_num_proc else contextlib.nullcontext():
+    with contextlib.ExitStack() as forking:
+        if effective_num_proc:
+            forking.enter_context(_parent_objects_frozen())
+            forking.enter_context(_results_inherited())
         result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.

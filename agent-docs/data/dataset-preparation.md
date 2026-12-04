@@ -329,10 +329,18 @@ again, so there the patch changes nothing.
 `datasets` learns that a parallel map's workers are done only when a read of their empty result queue times out, 50 ms
 after the last result. Every coordinated operation also installs `patch_datasets_result_wait`: on a pool that forks its
 workers, each job queues an end marker after its last result, whether it returns or raises, and the read stops at the
-last job's marker, which takes 0.05 s off each map and pack of the reference kit's text bake. A job's error raises once
+last job's marker, which takes 0.05 s off each such map of the reference kit's text bake. A job's error raises once
 every job has returned, as a `RuntimeError` holding its traceback when the pool could not rebuild it in the parent, and
-a worker that dies raises at once. A pool that spawns its workers, as `save_to_disk` and `push_to_hub` with `num_proc`
-do, keeps the `datasets` reader: its workers would import Halo to read the marker.
+a worker that dies raises at once. Inside a coordinated operation that maps in workers, the jobs write their results to
+a pipe the workers inherit rather than to a queue that a manager process serves, which saves the 0.03 s of starting,
+calling and stopping that process in the kit's tokenizing map. A read takes a result only once all its bytes are in, so
+a worker that dies halfway through one still raises as dead, and a job whose write breaks off raises its own error. A
+read in another thread or in a forked process, or after a read that stopped early, takes a manager's queue, and a job
+whose worker was forked outside the operation raises. So does a read that ends without a job's end marker though the
+job returned: its results were lost on the way. An operation started in another thread while one has the pipe open, or
+in a process forked while one had, makes none, and its reads take a manager's queue too. A pool that spawns its
+workers, as `save_to_disk` and `push_to_hub` with `num_proc` do, keeps the `datasets` reader: its workers would import
+Halo to read the marker.
 
 A coordinated operation that maps in workers freezes every object of its process (`gc.freeze`) until it returns, so a
 collection in a forked worker walks only the objects the worker made. A full collection there would walk all the
