@@ -304,11 +304,13 @@ document.
 
 Under `--tokenizer_backend hf`, a batch the library fast tokenizer would encode in its Rust backend goes through
 gigatoken's encoder instead, where the package is installed (the images install it) and gives the ids of the
-tokenizer's own call on every equivalence probe and on every added token inside a word, the probes encoded alone and
-as one batch (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once
-before the map, so forked workers inherit it, and each worker encodes single-threaded. It returns each text's id count
-and all the ids as two arrays read from gigatoken's buffers in place, and the map cuts, ends and writes the rows on
-those arrays, so no id gigatoken gives becomes a Python object.
+tokenizer's own call on every equivalence probe and on every added token inside a word, the probes encoded as the map
+encodes them, in order and again in reverse, so that each also follows the others in gigatoken's pretoken cache
+(`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once before the map,
+so forked workers inherit it, and each worker encodes one text at a time on its own thread: gigatoken's batch encode
+returns an awkward array, and importing awkward costs a bake more than batching saves. The encoder returns each text's
+id count and all the ids as two arrays, and the map cuts, ends and writes the rows on those arrays, so no id gigatoken
+gives becomes a Python object.
 
 The HF encode stays where the two could part:
 

@@ -1,6 +1,6 @@
 """Pluggable text→ids backend for dataset tokenization: ``hf`` (default), or ``gigatoken`` (optional extra), a proxy
 encoding through gigatoken's Rust encoder after verifying on a probe set that both produce identical ids. Also the
-gigatoken batch encoder the raw-text map uses under ``hf`` where it matches the tokenizer's call on that probe set."""
+gigatoken text encoder the raw-text map uses under ``hf`` where it matches the tokenizer's call on that probe set."""
 
 from __future__ import annotations
 
@@ -148,10 +148,9 @@ def _split_rows(lengths: np.ndarray, ids: np.ndarray) -> list[np.ndarray]:
 
 class GigatokenTextEncoder:
     """``tokenizer(texts, add_special_tokens=False)``'s ids for the tokenizer state it was verified on, as each text's id
-    count and all the ids in order, through gigatoken's single-threaded batch encode, whose flat arrays never become
-    Python lists, and a text holding a code point newer than Python's Unicode database through the tokenizer itself. A
-    forked worker uses the Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it
-    lazily."""
+    count and all the ids in order, through gigatoken's encode of one text at a time on the calling thread, and a text
+    holding a code point newer than Python's Unicode database through the tokenizer itself. A forked worker uses the
+    Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast) -> None:
         self._hf = tokenizer
@@ -192,11 +191,12 @@ class GigatokenTextEncoder:
         return {**self.__dict__, "_encoder": None}
 
     def _encode_on_gigatoken(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
-        """gigatoken's ids for every text in ``texts``, as each text's id count and all the ids, read in place from the
-        buffers of the awkward array it returns: no copy, and no awkward import here."""
-        layout = self._encoder.encode_batch(texts, parallel=False).layout
-        offsets = layout.offsets.data
-        return np.diff(offsets), layout.content.data[offsets[0] : offsets[-1]]
+        """gigatoken's ids for every text in ``texts``, as each text's id count and all the ids. One ``encode`` per
+        text, each a numpy array: the batch encode returns an awkward array, whose import costs a bake more CPU than
+        the batch saves."""
+        rows = [self._encoder.encode(text) for text in texts]
+        lengths = np.array([row.size for row in rows], dtype=np.int64)
+        return lengths, np.concatenate(rows) if rows else np.zeros(0, dtype=np.uint32)
 
 
 def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
@@ -324,15 +324,16 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
 
 def _is_faithful_on_probes(encoder: GigatokenTextEncoder, tokenizer: PreTrainedTokenizerFast) -> bool:
     """Whether ``encoder``'s gigatoken gives ``tokenizer(text, add_special_tokens=False)``'s ids on every equivalence
-    probe and on every added token inside a word, the probes encoded as one batch and one by one, read from gigatoken's
-    buffers as the map reads them. Read past the encoder's routing, which would send the whole added-token probe to the
-    tokenizer for one added token holding a code point newer than Python's Unicode database."""
+    probe and on every added token inside a word, encoded as the map encodes them, in order and again in reverse, so
+    each probe follows other texts in gigatoken's pretoken cache. Read past the encoder's routing, which would send the
+    whole added-token probe to the tokenizer for one added token holding a code point newer than Python's Unicode
+    database."""
     added = [token.content for token in tokenizer.backend_tokenizer.get_added_tokens_decoder().values()]
     probes = [*_equivalence_probes(tokenizer), "".join(f"x{token}y {token}\n" for token in added)]
     expected = tokenizer(probes, add_special_tokens=False)["input_ids"]
-    batch = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(probes))]
-    alone = [_split_rows(*encoder._encode_on_gigatoken([text]))[0].tolist() for text in probes]
-    return batch == expected and alone == expected
+    in_order = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(probes))]
+    in_reverse = [row.tolist() for row in _split_rows(*encoder._encode_on_gigatoken(probes[::-1]))]
+    return in_order == expected and in_reverse[::-1] == expected
 
 
 def build_gigatoken_text_encoder(tokenizer: PreTrainedTokenizerFast) -> GigatokenTextEncoder | None:
