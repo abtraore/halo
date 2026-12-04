@@ -267,8 +267,8 @@ serialized.
 
 The input then loads in a forked process while the tool loads the tokenizer or processor and, for a text bake, builds
 the text map's gigatoken tokenizer (`warm_tokenization`): on a local input both sides hold the GIL for most of their
-time, so threads would run them one after the other. The reference kit's 100,000-row Parquet sample loads in 0.72 s
-beside a 0.44 s tokenizer load and a 0.37 s gigatoken build. A dataset that maps its Arrow files comes back as their
+time, so threads would run them one after the other. The reference kit's 100,000-row Parquet sample loads in 0.63 s
+beside a 0.40 s tokenizer load and a 0.43 s gigatoken build. A dataset that maps its Arrow files comes back as their
 paths, not as a copy of its rows, and the tool refuses it if one of those files changes on disk between the end of the
 load and the tool reopening it. Otherwise the input must stay unchanged while it loads, as for any `datasets` load. The
 forked load opens its own connections: huggingface_hub drops its client in a forked child, fsspec keeps its filesystems

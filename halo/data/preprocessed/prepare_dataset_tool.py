@@ -104,7 +104,6 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
@@ -120,7 +119,6 @@ def load_vlm_processor(config: PreprocessingConfig):
     adopt_tokenizer_chat_template(processor)
 
     logger.info(f"VLM processor type: {type(processor).__name__}")
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
 
     return processor
 
@@ -427,6 +425,7 @@ def bake(
     logger.info(f"Train examples: {metadata.total_train_examples}")
     logger.info(f"Test examples: {metadata.total_test_examples}")
     logger.info(f"Num shards: {metadata.num_shards}")
+    logger.info(f"Tokenizer vocab size: {metadata.tokenizer_vocab_size}")
     if config.is_vlm:
         logger.info(f"VLM mode: {metadata.is_vlm}")
         logger.info(f"Has pixel_values: {metadata.has_pixel_values}")
