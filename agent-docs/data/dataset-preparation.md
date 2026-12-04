@@ -369,8 +369,8 @@ encodes them, in order and again in reverse, so that each also follows the other
 (`build_gigatoken_text_encoder`, `halo/model_loading/tokenizer_backend.py`). The encoder is built once before the map,
 so forked workers inherit it, and each worker encodes one text at a time on its own thread: gigatoken's batch encode
 returns an awkward array, and importing awkward costs a bake more than batching saves. Each text reaches gigatoken as
-the UTF-8 bytes of the batch's Arrow column, with no Python string made of it on the way, and a column whose bytes are
-not UTF-8 raises: Arrow reads a Parquet string column without checking them. `prepare_dataset.py` builds
+the UTF-8 bytes of the batch's Arrow column, and only the per-text checks below decode a text past ASCII. A column whose
+bytes are not UTF-8 raises, since Arrow reads a Parquet string column without checking them. `prepare_dataset.py` builds
 gigatoken's own tokenizer, the longest part of that build, while its input loads, and the next encoder built for the
 tokenizer takes it where the Rust backend and encoding state are still those it was built from. The encoder returns each
 text's id count and all the ids as two arrays, and the map cuts, ends and writes the rows on those arrays, so no id
@@ -382,9 +382,10 @@ The HF encode stays where the two could part:
 - The tokenizer has a setting gigatoken does not follow: an added token matched on whole words only (`single_word`) or
   on normalized text, `split_special_tokens`, BPE dropout, a `continuing_subword_prefix` or `end_of_word_suffix`, or a
   custom Python normalizer or pre-tokenizer.
-- Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`. The tokenizers library's Unicode
-  normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around 108 combining marks
-  of Unicode 10.0 to 15.0, so the Qwen family keeps the HF encode.
+- Its normalizer holds a kind other than `Replace`, `Prepend` and `Strip`, and is not NFC alone. The tokenizers
+  library's Unicode normalization forms read older tables than gigatoken's: NFC reorders and composes otherwise around
+  108 combining marks of Unicode 10.0 to 15.0. Under NFC alone (the Qwen family), only a text not in NFC already keeps
+  the HF encode; in a `Sequence`, a step before NFC can take a text out of NFC, so every text keeps it.
 - Its pre-tokenizer is none of the shapes gigatoken reads alike: regex `Split` steps isolating their matches followed by
   a `ByteLevel` with neither regex nor prefix space (the GPT-4 style), a `ByteLevel` alone with its regex and no prefix
   space, or a `Metaspace` alone. gigatoken reads every `Split` as isolating and not inverted, a lone `ByteLevel` always
@@ -394,14 +395,20 @@ The HF encode stays where the two could part:
 - For one batch: an added token, its flags, the normalizer, the pre-tokenizer, the model's options or the Rust backend
   itself changed after the processor was built. A model replaced in place by one of the same type, size and options is
   not seen.
-- For one text: it holds a code point Python's Unicode database (15.0) leaves unassigned. gigatoken's regex classes
-  the letters, marks and digits of Unicode 17.0, where the tokenizers library's stops at 16.0, so a contraction or a
-  digit group next to one splits otherwise.
+- For one text: it holds a code point Python's Unicode database (15.0) leaves unassigned, or the normalizer is NFC
+  alone and the text is not in NFC under that database. gigatoken's regex classes the letters, marks and digits of
+  Unicode 17.0, where the tokenizers library's stops at 16.0, so a contraction or a digit group next to one splits
+  otherwise. A text in NFC under Python's tables, holding only code points they assign, is in NFC under every version's
+  tables: a later version normalizes it alike (Unicode's normalization stability), and an earlier one, such as the
+  tokenizers library's, reads each code point it does not know as a starter that nothing reorders or composes across.
 
 The ids are checked on the probes only: on 22,000 random and FineWeb texts each, gigatoken gave the HF ids on all 18
-cached tokenizers it accepts, Inkling 2, gpt-oss, Mistral, Nemotron, GLM and LFM among them, and the GPT-2, cl100k and
-o200k split regexes and `Replace`, `Prepend` and `Strip` agree with the tokenizers library's on every code point
-Unicode 15.0 assigns.
+cached tokenizers it accepts that hold no NFC, Inkling 2, gpt-oss, Mistral, Nemotron, GLM and LFM among them, and the
+GPT-2, cl100k and o200k split regexes and `Replace`, `Prepend` and `Strip` agree with the tokenizers library's on every
+code point Unicode 15.0 assigns. Through the routing, the encoder gave the HF ids of all 17 cached Qwen tokenizers,
+Qwen2.5-VL to Qwen3.8, on 20,000 FineWeb-Edu rows and 20,000 random texts each, 7,671 of them in NFC. The library's NFC
+changed none of 1,552,862 random texts in NFC over every combining mark and canonical composite, 1,021,051 of which hold
+one of the 108 code points its tables lack.
 
 On 100,000 FineWeb rows (106.5M Inkling 2 tokens), 16 workers pinned to 16 cores map the text in 0.7 s through gigatoken and in 8.3 s with the HF encode (the reference kit's map stage).
 

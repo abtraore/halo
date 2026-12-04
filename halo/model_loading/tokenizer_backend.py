@@ -151,6 +151,20 @@ def _has_unassigned_code_point(document: bytes) -> bool:
     return any(unicodedata.category(char) == "Cn" for char in set(document.translate(None, _ASCII_BYTES).decode()))
 
 
+def _is_in_nfc(document: bytes) -> bool:
+    """Whether ``document``, UTF-8, is in NFC under Python's Unicode database. Holding only code points it assigns, such
+    a text is in NFC under every other version's tables too: a later one normalizes it alike (Unicode's normalization
+    stability), and an earlier one, such as the tokenizers library's, reads each code point it does not know as a
+    starter that nothing reorders or composes across, and each piece of the text between two of them is in NFC."""
+    return document.isascii() or unicodedata.is_normalized("NFC", document.decode())
+
+
+def _is_lone_nfc(normalizer: Any) -> bool:
+    """Whether ``normalizer`` is NFC alone, which the text encoder follows by sending a text not in NFC already to the
+    tokenizer. In a ``Sequence``, a step before it can take a text in NFC out of it."""
+    return normalizer is not None and json.loads(normalizer.__getstate__())["type"] == "NFC"
+
+
 def _split_rows(lengths: np.ndarray, ids: np.ndarray) -> list[np.ndarray]:
     """Each text's ids, from the texts' id counts and all their ids in order."""
     return [ids[end - length : end] for length, end in zip(lengths, np.cumsum(lengths), strict=True)]
@@ -159,34 +173,37 @@ def _split_rows(lengths: np.ndarray, ids: np.ndarray) -> list[np.ndarray]:
 class GigatokenTextEncoder:
     """``tokenizer(texts, add_special_tokens=False)``'s ids for the tokenizer state it was verified on, as each text's id
     count and all the ids in order, through gigatoken's encode of one text's UTF-8 bytes at a time on the calling
-    thread, and a text holding a code point newer than Python's Unicode database through the tokenizer itself. A forked
-    worker uses the Rust tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
+    thread, and a text gigatoken may read otherwise through the tokenizer itself. A forked worker uses the Rust
+    tokenizer it inherits; pickling drops it, and the receiving process rebuilds it lazily."""
 
     def __init__(self, tokenizer: PreTrainedTokenizerFast, gigatoken_tokenizer: Any = None) -> None:
         """``gigatoken_tokenizer``: one built ahead for this state of ``tokenizer``, else one is built here."""
         self._hf = tokenizer
         self._backend = tokenizer.backend_tokenizer
         self._state = _encoding_state(tokenizer)
+        self._nfc = _is_lone_nfc(self._backend.normalizer)
         self._encoder = gigatoken.Tokenizer(tokenizer) if gigatoken_tokenizer is None else gigatoken_tokenizer
 
     def __call__(self, documents: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
-        """The ids of ``documents``, each a text's UTF-8 bytes, which no Python string holds on gigatoken's way."""
+        """The ids of ``documents``, each a text's UTF-8 bytes, which reach gigatoken as they are."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._hf)
-        newer = [_has_unassigned_code_point(document) for document in documents]
-        lengths, ids = self._encode_on_gigatoken([doc for doc, new in zip(documents, newer, strict=True) if not new])
-        if not any(newer):
+        to_tokenizer = [self._is_read_otherwise(document) for document in documents]
+        lengths, ids = self._encode_on_gigatoken(
+            [document for document, routed in zip(documents, to_tokenizer, strict=True) if not routed]
+        )
+        if not any(to_tokenizer):
             return lengths, ids
         own = iter(
             self._hf(
-                [document.decode() for document, new in zip(documents, newer, strict=True) if new],
+                [document.decode() for document, routed in zip(documents, to_tokenizer, strict=True) if routed],
                 add_special_tokens=False,
                 return_attention_mask=False,
                 verbose=False,
             )["input_ids"]
         )
         fast_rows = iter(_split_rows(lengths, ids))
-        rows = [np.asarray(next(own) if new else next(fast_rows), dtype=np.int64) for new in newer]
+        rows = [np.asarray(next(own) if routed else next(fast_rows), dtype=np.int64) for routed in to_tokenizer]
         return np.array([row.size for row in rows], dtype=np.int64), np.concatenate(rows)
 
     def is_built_for(self, tokenizer: PreTrainedTokenizer) -> bool:
@@ -201,6 +218,11 @@ class GigatokenTextEncoder:
 
     def __getstate__(self) -> dict[str, Any]:
         return {**self.__dict__, "_encoder": None}
+
+    def _is_read_otherwise(self, document: bytes) -> bool:
+        """Whether gigatoken may read ``document``, UTF-8, otherwise than the tokenizer: it holds a code point newer
+        than Python's Unicode database, or the tokenizer normalizes to NFC and the text is not in NFC already."""
+        return _has_unassigned_code_point(document) or (self._nfc and not _is_in_nfc(document))
 
     def _encode_on_gigatoken(self, documents: list[bytes]) -> tuple[np.ndarray, np.ndarray]:
         """gigatoken's ids for each of ``documents``, UTF-8 bytes, as each one's id count and all the ids. One
@@ -315,7 +337,7 @@ def _find_text_encoder_refusal(tokenizer: PreTrainedTokenizerFast) -> str | None
         return "its normalizer or pre-tokenizer is a custom Python one"
     backend = tokenizer.backend_tokenizer
     added = backend.get_added_tokens_decoder().values()
-    normalizer = _find_unverified_normalizer(backend.normalizer)
+    normalizer = None if _is_lone_nfc(backend.normalizer) else _find_unverified_normalizer(backend.normalizer)
     if normalizer is not None:
         return f"its normalizer holds {normalizer}, which gigatoken was not checked against"
     pre_tokenizer = _find_unverified_pre_tokenizer(backend.pre_tokenizer)

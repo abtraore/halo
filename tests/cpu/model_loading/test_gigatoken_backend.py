@@ -7,6 +7,7 @@ import pickle
 import subprocess
 import sys
 import types
+import unicodedata
 import weakref
 
 import numpy as np
@@ -406,6 +407,14 @@ def test_an_added_token_newer_than_python_unicode_is_still_probed_on_gigatoken(m
             "holds NFC",
             id="nfc-in-a-sequence",
         ),
+        *(
+            pytest.param(
+                lambda tokenizer, form=form: _set_backend(tokenizer, "normalizer", getattr(normalizers, form)()),
+                f"holds {form}",
+                id=f"{form.lower()}-alone",
+            )
+            for form in ("NFKC", "NFD", "NFKD")
+        ),
         pytest.param(
             lambda tokenizer: _set_backend(
                 tokenizer,
@@ -507,6 +516,50 @@ def test_a_text_holding_a_code_point_newer_than_python_unicode_takes_the_tokeniz
     assert _rows(encoder(_utf8(texts[1:2]))) == _hf_ids(tokenizer, texts[1:2])
     assert fake.encoded == ["a b", "c d"]
     assert [fake.Tokenizer(tokenizer).encode(text.encode()).tolist() for text in texts] != _hf_ids(tokenizer, texts)
+
+
+def test_a_text_not_in_nfc_takes_the_tokenizer_under_nfc(monkeypatch):
+    """Under NFC alone, a text not in NFC already (U+0301 after a, which NFC composes) and a text holding a code point
+    newer than Python's Unicode database, both of which gigatoken reads otherwise here, are encoded by the tokenizer, the
+    rest of their batch by gigatoken, a text in NFC past ASCII included."""
+    corrupted = ("a\u0301 b", "\u088f b")
+    assert not unicodedata.is_normalized("NFC", corrupted[0]) and unicodedata.is_normalized("NFC", corrupted[1])
+    fake = _FakeGigatoken(corrupt_encode=lambda text, ids, previous: ids[::-1] if text in corrupted else ids)
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    _set_backend(tokenizer, "normalizer", normalizers.NFC())
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    texts = ["a b", *corrupted, "\u00e1 b", "c d"]
+    fake.encoded.clear()
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
+    assert fake.encoded == ["a b", "\u00e1 b", "c d"]
+    rebuilt = fake.Tokenizer(tokenizer)
+    assert [rebuilt.encode(text.encode()).tolist() for text in corrupted] != _hf_ids(tokenizer, list(corrupted))
+
+
+def test_a_batch_wholly_for_the_tokenizer_or_empty_gives_its_ids(monkeypatch):
+    """Under NFC alone, a batch whose every text takes the tokenizer sends gigatoken nothing, and an empty batch gives
+    no ids."""
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    tokenizer = _tokenizer()
+    _set_backend(tokenizer, "normalizer", normalizers.NFC())
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    texts = ["a\u0301 b", "\u088f b"]
+    fake.encoded.clear()
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
+    assert fake.encoded == []
+    lengths, ids = encoder([])
+    assert lengths.size == 0 and ids.size == 0
+
+
+def test_a_text_not_in_nfc_stays_on_gigatoken_without_nfc(monkeypatch):
+    fake = _FakeGigatoken()
+    monkeypatch.setattr(tb, "gigatoken", fake)
+    encoder = tb.build_gigatoken_text_encoder(_tokenizer())
+    fake.encoded.clear()
+    encoder(_utf8(["a\u0301 b"]))
+    assert fake.encoded == ["a\u0301 b"]
 
 
 def test_a_pickled_text_encoder_rebuilds_for_the_state_it_was_verified_on(monkeypatch):
@@ -829,13 +882,19 @@ def test_the_real_warm_up_keeps_no_tokenizer_alive():
     assert dropped() is None
 
 
-def test_a_real_nfc_tokenizer_keeps_the_hf_encode(caplog):
-    """Qwen3 normalizes to NFC, which the tokenizers library and gigatoken reorder apart around a Unicode 10.0 mark
-    (U+0C3C after U+0301)."""
+def test_a_real_nfc_tokenizer_sends_a_text_not_in_nfc_to_the_tokenizer():
+    """Qwen3 normalizes to NFC, which the tokenizers library and gigatoken reorder apart around U+0C3C, a mark of
+    Unicode 14.0, after U+0301: that text is encoded by the tokenizer, and gigatoken gives the ids of texts in NFC, one
+    holding the same mark. A text in NFC holding a code point newer than Python's Unicode database still takes the
+    tokenizer."""
     pytest.importorskip("gigatoken")
-    with caplog.at_level("INFO", logger=tb.__name__):
-        assert tb.build_gigatoken_text_encoder(load_cached_tokenizer(MODEL_NAME)) is None
-    assert "holds NFC" in caplog.text
+    tokenizer = load_cached_tokenizer(MODEL_NAME)
+    encoder = tb.build_gigatoken_text_encoder(tokenizer)
+    assert encoder is not None
+    reordered = "x\u0301\u0c3c"
+    texts = [*tb._PROBE_TEXTS, reordered, "\u00e1\u0c3c", "e\u0301 or \u00e9", "\u088f's"]
+    assert _rows(encoder(_utf8(texts))) == _hf_ids(tokenizer, texts)
+    assert tb.gigatoken.Tokenizer(tokenizer).encode(reordered.encode()).tolist() != _hf_ids(tokenizer, [reordered])[0]
 
 
 if __name__ == "__main__":
