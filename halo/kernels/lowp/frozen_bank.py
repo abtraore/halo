@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from torch.autograd import Function
+from torch.autograd.function import once_differentiable
 
-from halo.kernels.grouped_mm import grouped_mm_grads
+from halo.kernels.grouped_mm import grouped_mm_grads, grouped_mm_product
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
@@ -161,14 +161,18 @@ def build_frozen_banks(
 
 
 class _FrozenBankGroupedMM(Function):
+    """Once-differentiable, as :func:`halo.kernels.grouped_mm.grouped_mm` is: where the backward runs the Triton
+    kernels it records no graph."""
+
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        return grouped_mm_product(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs)
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
         weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)

@@ -84,6 +84,9 @@ the default.
 - **A fused kernel fails on your GPU:** turn off the one that fails
   ([Turning off a fused kernel](../agent-docs/reference/troubleshooting.md#turning-off-a-fused-kernel) ↗).
   - `HALO_FUSED_GLU=0`: the GLU kernels.
+  - `HALO_TRITON_GROUPED_MM=0`: the grouped GEMM of MoE experts on GPUs other
+    than H100, H200, B200 and B300 (the RTX PRO 6000, for one), which goes back
+    to torch's loop over the experts.
   - `HALO_HC_KERNELS=0`: the hyper-connections of GLM-5 Next and DeepSeek-V4.
   - `HALO_DSA_MATMUL=0`: the DSA layers of GLM-5 Next, which go back to stock SDPA.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back

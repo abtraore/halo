@@ -9,16 +9,19 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.grouped_mm import grouped_mm
+from halo.kernels.grouped_mm import grouped_mm, uses_triton_grouped_mm
 from halo.kernels.lowp.spec import LowpSpec
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import fro_rel_err
+from tests.common.numerics import fro_rel_err, max_abs_rel_err
 from tests.common.rank_log import log
 
 DEV = "cuda"
 K, N = 128, 96
 # One interior and one trailing empty expert; a dropped zero-width group shifts the tail past the interior one.
 SKEWED_COUNTS = (7, 33, 0, 1, 64, 0)
+# Where the Triton kernels answer, a product holds within one bf16 step of the loop's peak; a row slid into the next
+# group misses by O(1).
+TRITON_TOLERANCE = 2.0**-7
 
 
 def _offsets(counts, dtype=torch.int32):
@@ -33,6 +36,19 @@ def _reference(x, w, offs):
         outs.append(x[start:end] @ w[expert])
         start = end
     return torch.cat(outs, 0)
+
+
+def _assert_matches_the_loop(actual, reference, takes_triton, label):
+    """Bitwise where torch's grouped GEMM answers; within :data:`TRITON_TOLERANCE` where the Triton kernels do, as their
+    tiles sum in another order. ``takes_triton`` is ``uses_triton_grouped_mm`` on the forward's operands, whose layout
+    and dtype the backward's share."""
+    if takes_triton:
+        error = max_abs_rel_err(actual, reference)
+        assert error <= TRITON_TOLERANCE, f"{label}: error {error:.3e} past {TRITON_TOLERANCE:.3e}"
+        return error
+    diff = (actual.float() - reference.float()).abs().max().item()
+    assert diff == 0.0, f"{label}: maxdiff {diff:.3e}"
+    return diff
 
 
 def _operands(counts, requires_grad=False):
@@ -50,9 +66,7 @@ def test_empty_groups_forward_matches_the_per_expert_loop():
     reference = _reference(x, w, offs)
 
     assert out.shape == (sum(SKEWED_COUNTS), N), f"wrong row count with empty groups: {tuple(out.shape)}"
-    diff = (out.float() - reference.float()).abs().max().item()
-    # Exact: shifted rows differ by O(1), and a tolerance could hide them.
-    assert diff == 0.0, f"empty-group forward diverged from the loop: maxdiff {diff:.3e}"
+    diff = _assert_matches_the_loop(out, reference, uses_triton_grouped_mm(x, w, offs), "empty-group forward")
     print(f"  forward counts={SKEWED_COUNTS} offs={offs.tolist()} maxdiff {diff:.1e} PASS")
 
 
@@ -88,9 +102,9 @@ def test_empty_group_gradients_match_the_per_expert_loop():
     ref_w = w.detach().clone().requires_grad_(True)
     _reference(ref_x, ref_w, offs).backward(seed_grad)
 
-    dx = (x.grad.float() - ref_x.grad.float()).abs().max().item()
-    dw = (w.grad.float() - ref_w.grad.float()).abs().max().item()
-    assert dx == 0.0 and dw == 0.0, f"empty-group grads diverged from the loop: dx {dx:.3e}, dw {dw:.3e}"
+    takes_triton = uses_triton_grouped_mm(x, w, offs)
+    dx = _assert_matches_the_loop(x.grad, ref_x.grad, takes_triton, "empty-group input gradient")
+    dw = _assert_matches_the_loop(w.grad, ref_w.grad, takes_triton, "empty-group weight gradient")
     print(f"  backward vs loop: dx {dx:.1e} dw {dw:.1e} PASS")
 
 
@@ -98,8 +112,8 @@ def test_a_single_expert_holding_every_token_is_still_correct():
     counts = (0, 0, 0, 0, 105, 0)
     x, w = _operands(counts)
     offs = _offsets(counts)
-    diff = (grouped_mm(x, w, offs=offs).float() - _reference(x, w, offs).float()).abs().max().item()
-    assert diff == 0.0, f"all-but-one-empty routing diverged: {diff:.3e}"
+    out, reference = grouped_mm(x, w, offs=offs), _reference(x, w, offs)
+    _assert_matches_the_loop(out, reference, uses_triton_grouped_mm(x, w, offs), "all-but-one-empty routing")
     print("  single live expert PASS")
 
 
@@ -117,8 +131,8 @@ def test_int64_offsets_are_normalized_by_the_wrapper():
         raw_rejected = "int32" in str(err).lower()
     assert raw_rejected, "F.grouped_mm accepted int64 offsets; the wrapper's cast is no longer load-bearing"
 
-    diff = (grouped_mm(x, w, offs=offs64).float() - _reference(x, w, _offsets(SKEWED_COUNTS)).float()).abs().max()
-    assert diff.item() == 0.0, "int64 offsets took a different path than int32"
+    same = torch.equal(grouped_mm(x, w, offs=offs64), grouped_mm(x, w, offs=_offsets(SKEWED_COUNTS)))
+    assert same, "int64 offsets took a different path than int32"
     print("  int64 offsets normalized (raw kernel refuses them) PASS")
 
 

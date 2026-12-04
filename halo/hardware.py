@@ -55,6 +55,12 @@ def supports_grouped_mm() -> bool:
     return (major * 10 + minor) >= 90
 
 
+def has_native_grouped_mm() -> bool:
+    """Compute capability 9.x or 10.x, where torch's bf16 grouped GEMM runs a CUTLASS kernel. Elsewhere, and for any
+    other dtype, torch copies the offsets to the host and runs one matmul per group."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10)
+
+
 @dataclass(frozen=True)
 class GpuPeak:
     """One GPU's dense Tensor-Core peaks by precision and its name aliases; an alias matches when every token of it is
