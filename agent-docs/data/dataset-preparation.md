@@ -265,6 +265,27 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
+The input then loads in a forked process while the tool loads the tokenizer or processor: on a local input both loads
+hold the GIL for most of their time, so threads would run them one after the other. The reference kit's 100,000-row
+Parquet sample loads in 0.64 s beside a 0.5 s tokenizer load. A dataset that maps its Arrow files comes back as their
+paths, not as a copy of its rows, and the tool refuses it if one of those files changes on disk between the end of the
+load and the tool reopening it. Otherwise the input must stay unchanged while it loads, as for any `datasets` load. The
+forked load opens its own connections: huggingface_hub drops its client in a forked child, fsspec keeps its filesystems
+per process, and each `S3Client` builds its own session. A client reused from the parent would share its sockets with
+it. The load dies with the tool (a parent-death signal). A tokenizer that fails to load, or the SIGTERM the tool turns
+into an exit, makes the tool send the load a SIGTERM, and kill it if it still runs 10 s later. The load turns its first
+stop, a SIGTERM or a SIGINT the tool's process does not ignore (a shell without job control starts a background command
+with SIGINT ignored), into an exception that unwinds it, so `datasets` removes the partial Arrow files a kill would
+leave in its cache, unless the tool's kill comes first: a progress bar that closes into an output nobody drains holds
+the unwinding past those 10 s, and the kill leaves the files. It ignores any later stop, so when a stop reaches the load
+and the tool together (Ctrl-C, a scheduler's), the tool's SIGTERM does not cut that removal short. The load flushes its
+output before it sends its result, then exits at once, whatever threads it left running, and the tool goes on without
+waiting for its process to end. Once unwound, a stopped load exits at once and sends, prints and flushes nothing of its
+own, even where a bare `except` swallowed the exception: a flush into an output nobody drains would wait for ever. An
+error the load raises, its own `sys.exit` included, raises in the tool with the load's traceback as a note, and one that
+pickle cannot rebuild raises as a `RuntimeError` holding that traceback. A load process that exits before it has sent
+all of its result raises a `RuntimeError` naming its exit code.
+
 Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
 scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
 copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same

@@ -2,12 +2,20 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import ctypes
 import hashlib
 import logging
+import multiprocessing
 import os
+import pickle
 import shutil
+import signal
 import sys
+import traceback
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from multiprocessing.connection import Connection
+from typing import Any
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -34,6 +42,15 @@ logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+# How long a failed tool waits for its stopped input load to unwind, which removes the load's partial Arrow files from
+# the datasets cache, before it kills the load.
+_LOAD_STOP_S = 10
+# What multiprocessing.connection raises when the writer's end closes partway through a message.
+_PARTIAL_MESSAGE_ARGS = ("got end of file during message",)
+# <linux/prctl.h>; the stdlib exposes no prctl.
+_PR_SET_PDEATHSIG = 1
+
+_LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 @dataclass
@@ -143,6 +160,130 @@ def load_input_dataset(args: PrepareDatasetArguments) -> DatasetDict:
             logger.info(f"    columns: {ds.column_names}")
 
     return dataset
+
+
+def _file_identities(dataset: DatasetDict) -> dict[str, tuple[int, int, int, int]]:
+    """Device, inode, size and modification time of the file at the path of each Arrow file ``dataset`` maps."""
+    statuses = {f["filename"]: os.stat(f["filename"]) for split in dataset.values() for f in split.cache_files}
+    return {path: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns) for path, s in statuses.items()}
+
+
+class _InputLoadStopped(BaseException):
+    """What a stop raises in the forked input load, so the load unwinds and datasets removes the partial Arrow files a
+    kill would leave in its cache. Not a SystemExit: the load's own exit is a failure of the load, and goes to the tool
+    as one."""
+
+
+def _input_dataset_message(args: PrepareDatasetArguments) -> tuple:
+    """What the forked input load sends the tool: the input dataset with the identity of each Arrow file it maps, or
+    the error the load raised, its own exit included (None where pickle cannot rebuild it), with its traceback. A
+    dataset that maps its Arrow files crosses as their paths, not as a copy of its rows."""
+    try:
+        dataset = load_input_dataset(args)
+        return ("loaded", dataset, _file_identities(dataset))
+    except (Exception, SystemExit) as error:
+        trace = traceback.format_exc()
+        try:
+            pickle.loads(pickle.dumps(error))
+        except Exception:  # crosses as its traceback alone
+            error = None
+        return ("raised", error, trace)
+
+
+def _send_input_dataset(args: PrepareDatasetArguments, sender: Connection, tool_pid: int) -> None:
+    """The forked input load: die with the tool, send it :func:`_input_dataset_message`, and exit at once, past any
+    non-daemon thread the load left running, whose wait would hold the tool too. Its first stop raises
+    :class:`_InputLoadStopped` and, once the load has unwound, ends it with 128 plus the signal's number, with nothing
+    more sent, printed or flushed, even where a bare except swallowed that exception: a flush into an output nobody
+    drains would wait for ever, and so would the tool, which waits for the load with no deadline."""
+    if _LIBC.prctl(_PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "prctl(PR_SET_PDEATHSIG) failed for the forked input load")
+    if os.getppid() != tool_pid:  # the tool died before the signal was set
+        return
+    code, stop_code = 1, 0
+
+    def stop(signum: int, frame: Any) -> None:
+        # Only the first stop raises: one that reaches the tool too (Ctrl-C, a scheduler's) makes the tool send its own
+        # SIGTERM while the load unwinds, and that SIGTERM must not cut the removal of its partial output short.
+        nonlocal stop_code
+        if not stop_code:
+            stop_code = 128 + signum
+            raise _InputLoadStopped
+
+    try:
+        # SIGTERM is how the tool stops the load; a SIGINT the tool ignores (a background command's) stays ignored.
+        signal.signal(signal.SIGTERM, stop)
+        if signal.getsignal(signal.SIGINT) is not signal.SIG_IGN:
+            signal.signal(signal.SIGINT, stop)
+        message = _input_dataset_message(args)
+        if not stop_code:
+            # What the load printed comes out before the tool goes on with what it sends.
+            for stream in (sys.stdout, sys.stderr):
+                if stream is not None:  # None where Python started without that file descriptor
+                    stream.flush()
+            sender.send(message)
+            code = 0
+    except Exception:
+        report = traceback.format_exc()
+        if not stop_code:  # the tool's error points at this report
+            sys.stderr.write(report)
+            sys.stderr.flush()
+    finally:
+        os._exit(stop_code or code)
+
+
+def _load_input_alongside(args: PrepareDatasetArguments, load_other: Callable[[], Any]) -> tuple[Any, DatasetDict]:
+    """``load_other()`` and the input dataset, loaded meanwhile in a forked process that dies with this one. The load's
+    error raises here with its traceback as a note, and so do the exit of its process before it sent all of its result
+    and an Arrow file it maps that changes on disk between the end of the load and its reopening here. An exception here
+    first (an error in ``load_other``, or the SIGTERM the tool turns into an exit) stops the load rather than wait for
+    the rest of it."""
+    forking = multiprocessing.get_context("fork")
+    receiver, sender = forking.Pipe(duplex=False)
+    load = forking.Process(target=_send_input_dataset, args=(args, sender, os.getpid()), name="input-load")
+    try:
+        load.start()
+        sender.close()
+        other = load_other()
+        try:
+            message = receiver.recv_bytes()
+        except (EOFError, OSError) as error:
+            # The load's exit closes the pipe. Any other error is this process's own, a signal handler's say.
+            if not isinstance(error, EOFError) and error.args != _PARTIAL_MESSAGE_ARGS:
+                raise
+            load.join()
+            raise RuntimeError(
+                f"The process loading {args.input} exited with code {load.exitcode} before it sent the dataset: "
+                "killed by a signal (a negative code, out of memory say), stopped by one (128 plus its number), or "
+                "crashed in native code. What it printed is above."
+            ) from None
+    except BaseException:
+        if load.pid is not None:
+            load.terminate()
+            try:
+                load.join(_LOAD_STOP_S)
+            finally:  # a second signal during the wait still kills it
+                load.kill()
+                load.join()
+        raise
+    finally:
+        receiver.close()
+    # A load that sent its message exits at once and multiprocessing reaps it at exit: no waiting here for the kernel
+    # to free its copy of this process.
+    outcome, *details = pickle.loads(message)
+    if outcome == "raised":
+        error, trace = details
+        if error is None:
+            raise RuntimeError(f"Loading {args.input} raised an error that cannot cross processes:\n{trace}")
+        error.add_note(f"Raised in the forked input load:\n{trace}")
+        raise error
+    dataset, identities = details
+    if _file_identities(dataset) != identities:
+        raise RuntimeError(
+            f"An Arrow file of {args.input} changed on disk between the end of its load and its reopening in this "
+            "process, so its rows would not match the dataset loaded. Rerun once whatever rewrites the input is done."
+        )
+    return other, dataset
 
 
 def require_declared_columns(dataset: DatasetDict, config: PreprocessingConfig, source: str) -> None:
@@ -344,8 +485,10 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
-        dataset = load_input_dataset(args)
+        # A process, not a thread: on a local input both loads hold the GIL for most of their time.
+        tokenizer_or_processor, dataset = _load_input_alongside(
+            args, lambda: load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
+        )
         require_declared_columns(dataset, config, args.input)
         try:
             bake(dataset, tokenizer_or_processor, config, staged, scratch)
