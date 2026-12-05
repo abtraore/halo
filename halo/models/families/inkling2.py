@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router at the run dtype,
 the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at each packed
-document's start, the attention output's sigmoid gate on the fused GLU kernels, the attention residuals on Triton
-kernels behind ``HALO_ATTENTION_RESIDUAL_KERNELS`` or as plain matmuls, and Mini's message gates on Triton kernels
-behind ``HALO_MESSAGE_GATE_KERNELS`` or eagerly at the run dtype."""
+document's start, the attention output's sigmoid gate on the fused GLU kernels, and Triton kernels, each behind a
+``HALO_*_KERNELS`` knob, for the L2 clips of queries, keys and relative states and for Mini's message gates, which
+otherwise run eagerly, and for the attention residuals, which otherwise run as plain matmuls."""
 
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from halo.kernels.attention_residual import (
     warm_attention_residual_kernels,
 )
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.l2_clip import l2_clip, warm_l2_clip_kernels
 from halo.kernels.message_gate import MAX_RANK, message_gate, warm_message_gate_kernels
 from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -61,10 +62,22 @@ _GATED_OUTPUT_PROJECTIONS = (
     inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
 )
 _SIGMOID_GATE = GluCombine.sigmoid()
+_L2_CLIPS = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
+_SCALED_L2_CLIPS = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
+_LOG_SCALED_L2_CLIPS = (
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+)
+_LOG_SCALES = (inkling2_modeling.Inkling2LogScale, inkling2_loop_modeling.Inkling2LoopLogScale)
+_KEY_VALUE_PROJECTIONS = (
+    inkling2_modeling.Inkling2KeyValueProjection,
+    inkling2_loop_modeling.Inkling2LoopKeyValueProjection,
+)
 # The release's weightless norms. A subclass that holds nothing counts as one: the Liger role's runs the same
 # normalization on torch's fused kernel, and a subclass that changed the normalization would have to be refused here.
 _WEIGHTLESS_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
-_RESIDUAL_STATE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+# The dtypes the residual and L2 clip kernels take their states in.
+_STATE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _GATE_INPUT_DTYPES = (torch.bfloat16, torch.float32)
 # The reason of a call off CUDA, empty, or with shapes or devices upstream's forward rejects: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
@@ -91,6 +104,11 @@ def uses_attention_residual_kernels() -> bool:
 def uses_message_gate_kernels() -> bool:
     """Read per call, as :func:`uses_attention_residual_kernels`."""
     return env_flag("HALO_MESSAGE_GATE_KERNELS", True)
+
+
+def uses_l2_clip_kernels() -> bool:
+    """Read per call, as :func:`uses_attention_residual_kernels`."""
+    return env_flag("HALO_L2_CLIP_KERNELS", True)
 
 
 def _has_hooks(module: nn.Module) -> bool:
@@ -147,7 +165,7 @@ def _residual_unfusable_reason(module: nn.Module, block_states: torch.Tensor, pa
         return _EXPECTED_FALLBACK  # upstream's forward raises
     if type(block_states) is not torch.Tensor or type(partial) is not torch.Tensor:
         return "states that are not plain tensors, as DTensors are"
-    if block_states.dtype not in _RESIDUAL_STATE_DTYPES or partial.dtype not in _RESIDUAL_STATE_DTYPES:
+    if block_states.dtype not in _STATE_DTYPES or partial.dtype not in _STATE_DTYPES:
         return f"states in {block_states.dtype} and {partial.dtype} (bf16, fp16 or fp32)"
     if torch.is_autocast_enabled(partial.device.type):
         return "an active autocast, under which the matmuls run in its dtype"
@@ -206,6 +224,120 @@ def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_sta
     ):
         return self.linear(_SIGMOID_GATE(gate, attn_output))
     return self.linear((attn_output.float() * torch.sigmoid(gate.float())).to(attn_output.dtype))
+
+
+def _scale_unfusable_reason(scale: torch.Tensor) -> str | None:
+    # A DTensor is a subclass of Tensor, which this module does not import to test for.
+    if type(scale) is not nn.Parameter:
+        return "a scale that is not a plain tensor, as a sharded DTensor is"
+    if scale.requires_grad:
+        return "a trained scale, whose gradient the kernels do not compute"
+    if scale.dtype not in _STATE_DTYPES:
+        return f"a scale in {scale.dtype} (bf16, fp16 or fp32)"
+    return None
+
+
+def _clip_states_unfusable_reason(
+    states: torch.Tensor, scale: torch.Tensor | None, position_ids: torch.Tensor | None
+) -> str | None:
+    if not states.is_cuda or states.numel() == 0:
+        return _EXPECTED_FALLBACK
+    if type(states) is not torch.Tensor:
+        return "states that are not plain tensors, as DTensors are"
+    if states.dtype not in _STATE_DTYPES:
+        return f"states in {states.dtype} (bf16, fp16 or fp32)"
+    if scale is not None:
+        if scale.device != states.device:
+            return _EXPECTED_FALLBACK  # upstream's forward raises
+        # Upstream broadcasts the states against the scale, which would give them a shape of the scale's.
+        if states.dim() < 2 or tuple(states.shape[-2:]) != tuple(scale.shape):
+            return "states whose heads and width are not the scale's shape"
+    if position_ids is not None:
+        if position_ids.device != states.device:
+            return _EXPECTED_FALLBACK  # upstream's forward raises
+        # Upstream broadcasts the position ids against the tokens, which would take a larger shape from them.
+        tokens = states.shape[:-2]
+        if position_ids.dim() > len(tokens) or any(
+            size not in (1, token) for size, token in zip(reversed(position_ids.shape), reversed(tokens), strict=False)
+        ):
+            return "position ids that do not broadcast to the states' tokens"
+    return None
+
+
+def _clip_unfusable_reason(module: nn.Module, states: torch.Tensor, position_ids: torch.Tensor | None) -> str | None:
+    """Why the L2 clip kernels cannot run this call of ``module``, or ``None``: a log-scaled clip's own clip and log
+    scale, which the kernels replace with their release's math, then the scale, then the call's states and position
+    ids. The scaled clip takes no position."""
+    scale = None
+    if isinstance(module, _LOG_SCALED_L2_CLIPS):
+        clip, log_scale = module.l2_clip, module.log_scale
+        if type(clip) not in _L2_CLIPS or type(log_scale) not in _LOG_SCALES:
+            return f"the {type(clip).__name__} and {type(log_scale).__name__} in place of the release's clip and log scale"
+        if _has_hooks(clip) or _has_hooks(log_scale):
+            return "a forward or backward hook on the clip or the log scale"
+        if position_ids is None:
+            return _EXPECTED_FALLBACK  # upstream's forward raises
+        scale = module.scale
+    elif isinstance(module, _SCALED_L2_CLIPS):
+        scale, position_ids = module.scale, None
+    else:
+        position_ids = None
+    if scale is not None:
+        reason = _scale_unfusable_reason(scale)
+        if reason is not None:
+            return reason
+    return _clip_states_unfusable_reason(states, scale, position_ids)
+
+
+def is_l2_clip_fusable(module: nn.Module, states: torch.Tensor, position_ids: torch.Tensor | None = None) -> bool:
+    """Whether an L2 clip, scaled L2 clip or log-scaled L2 clip runs this call on the kernels: the knob is on, the
+    states are plain bf16, fp16 or fp32 CUDA tensors, a scale is a frozen plain parameter shaped as their heads, the
+    position ids broadcast to their tokens, and a log-scaled clip holds the release's clip and log scale, without
+    hooks. A call that the knob would take but that cannot run logs its reason once on rank 0."""
+    if not uses_l2_clip_kernels():
+        return False
+    return _is_fusable(
+        _clip_unfusable_reason(module, states, position_ids), "Inkling 2's L2 clips run eagerly where they have %s."
+    )
+
+
+def _log_scales(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Tensor:
+    """Each token's ``1 + alpha * log(max((position + 1) / n_floor, 1))`` in fp32, in the operations upstream's log
+    scale runs, so the kernels scale by the same bits."""
+    return 1.0 + log_scale.log_scaling_alpha * torch.log(
+        ((position_ids + 1).float() / log_scale.log_scaling_n_floor).clamp(min=1.0)
+    )
+
+
+def _clip_on_kernels(module: nn.Module, states: torch.Tensor, position_ids: torch.Tensor | None) -> torch.Tensor:
+    if isinstance(module, _LOG_SCALED_L2_CLIPS):
+        token_scales = _log_scales(module.log_scale, position_ids)
+        return l2_clip(states, module.l2_clip.threshold, module.scale, token_scales)
+    return l2_clip(states, module.threshold, module.scale if isinstance(module, _SCALED_L2_CLIPS) else None)
+
+
+def _l2_clip_forward(upstream):
+    """Upstream's L2 clip, the keys' and a log-scaled clip's own, on the L2 clip kernels where the call can run on them
+    (:func:`is_l2_clip_fusable`)."""
+
+    def forward(self, hidden_states):
+        if is_l2_clip_fusable(self, hidden_states):
+            return _clip_on_kernels(self, hidden_states, None)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    """Upstream's scaled or log-scaled clip of the queries or relative states, on the L2 clip kernels where the call
+    can run on them (:func:`is_l2_clip_fusable`)."""
+
+    def forward(self, hidden_states, position_ids=None):
+        if is_l2_clip_fusable(self, hidden_states, position_ids):
+            return _clip_on_kernels(self, hidden_states, position_ids)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -499,7 +631,7 @@ def _run_dtypes(model: nn.Module) -> set[torch.dtype]:
     """The dtypes a step can hand the residuals their block states in: the input embeddings', and the dtype the model
     was loaded in, which differs where fp32 master weights keep the embeddings in fp32 and FSDP2 computes in it."""
     loaded = getattr(model.config, "dtype", None)
-    return {model.get_input_embeddings().weight.dtype} | ({loaded} if loaded in _RESIDUAL_STATE_DTYPES else set())
+    return {model.get_input_embeddings().weight.dtype} | ({loaded} if loaded in _STATE_DTYPES else set())
 
 
 def attention_residual_layouts(model: nn.Module) -> set[tuple]:
@@ -561,6 +693,45 @@ def warm_gated_output_projections(model: nn.Module) -> None:
             torch.autograd.grad(out, (gate, attn_output), torch.ones_like(out))
 
 
+def l2_clip_layouts(model: nn.Module) -> set[tuple]:
+    """``(device, states dtype, scale dtype, width, token-scaled)`` of each L2 clip of ``model``: the scale dtype is
+    ``None`` for the key clip, and a log-scaled clip is token-scaled. The states come in each run dtype
+    (:func:`_run_dtypes`), the scale in its own dtype or a run dtype, as FSDP2 casts it. A log-scaled clip whose scale
+    trains falls back to upstream's forward, whose own clip runs on fp32 states without a scale. Whether a scale trains
+    is not read: the warm-up may run before PEFT freezes the model."""
+    scaled = [module for module in model.modules() if isinstance(module, _SCALED_L2_CLIPS + _LOG_SCALED_L2_CLIPS)]
+    keys = [
+        module
+        for module in model.modules()
+        if isinstance(module, _KEY_VALUE_PROJECTIONS) and isinstance(module.norm, _L2_CLIPS)
+    ]
+    if not scaled and not keys:
+        return set()
+    run_dtypes = _run_dtypes(model)
+    layouts = set()
+    for module in scaled:
+        scale, log_scaled = module.scale, isinstance(module, _LOG_SCALED_L2_CLIPS)
+        width = scale.shape[-1]
+        for states_dtype, scale_dtype in itertools.product(run_dtypes, run_dtypes | {scale.dtype}):
+            layouts.add((scale.device, states_dtype, scale_dtype, width, log_scaled))
+        if log_scaled:
+            layouts.add((scale.device, torch.float32, None, width, False))
+    for module in keys:
+        for states_dtype in run_dtypes:
+            layouts.add((module.linear.weight.device, states_dtype, None, module.head_dim, False))
+    return layouts
+
+
+def warm_l2_clips(model: nn.Module) -> None:
+    """Compile the kernels each CUDA L2 clip of ``model`` runs, as :func:`warm_attention_residuals` does for the
+    residuals. Rank-local, no collective; a no-op with the knob off."""
+    if not uses_l2_clip_kernels() or not torch.cuda.is_available():
+        return
+    for device, *layout in sorted(l2_clip_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_l2_clip_kernels(device, *layout)
+
+
 def message_gate_layouts(model: nn.Module) -> set[tuple]:
     """``(device, hidden dtype, message dtype, down dtype, gate dtype, hidden size, rank)`` of each message gate of
     ``model`` that can run on the kernels: with its projections in bf16, or with bf16 among the run dtypes
@@ -604,6 +775,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -628,10 +802,18 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
     )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    for name in ("scaled_l2_clip", "log_scaled_l2_clip"):
+        verify_upstream_parameters(
+            upstream[name], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+        )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("LogScaledL2Clip"), _scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -646,7 +828,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of the attention output gates',
-    the attention residuals' and the message gates' kernels."""
+    the L2 clips', the attention residuals' and the message gates' kernels."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
@@ -670,5 +852,6 @@ def apply_inkling2_patches() -> None:
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
     register_kernel_warmup(warm_gated_output_projections)
+    register_kernel_warmup(warm_l2_clips)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)
