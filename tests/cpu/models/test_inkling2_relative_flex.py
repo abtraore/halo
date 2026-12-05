@@ -395,6 +395,31 @@ def test_a_warmed_model_compiles_nothing_on_its_first_rows(frozen, family):
                     assert len(calls) == row["input_ids"].shape[0] * _layer_calls(model)
 
 
+def test_the_kernel_reads_its_rows_as_views():
+    """A slice's backward writes a zero tensor of the whole batch per row, which the autograd engine then sums; one
+    split's backward joins the rows' gradients in one copy. A lone row is a view of each whole tensor, like the split
+    rows, whose backward copies nothing. The relative logits, which the score modifier holds, have the largest
+    gradient, so they are checked with the query, key and value."""
+    model = _model().train()
+    model.config._attn_implementation = INKLING2_RELATIVE_FLEX
+    nodes: dict[int, list[set[str]]] = {2: [], 1: []}
+    with kernel_on_cpu():
+        compiled = kernel._compiled_flex
+        for batch, seen in nodes.items():
+
+            def recording(query, key, value, seen=seen, **kwargs):
+                cells = (cell.cell_contents for cell in kwargs["score_mod"].__closure__)
+                (bias,) = (cell for cell in cells if torch.is_tensor(cell))
+                seen.append({t.grad_fn.name() for t in (query, key, value, bias)})
+                return compiled(query, key, value, **kwargs)
+
+            with mock.patch.object(kernel, "_compiled_flex", recording):
+                logits = model(input_ids=_ids(model, batch, LENGTH), use_cache=False).logits
+            logits.float().square().mean().backward()
+    assert len(nodes[2]) == 2 * _layer_calls(model) and all(names == {"SplitBackward0"} for names in nodes[2])
+    assert len(nodes[1]) == _layer_calls(model) and all(names == {"ExpandBackward0"} for names in nodes[1])
+
+
 def test_the_warmup_skips_a_model_on_another_attention():
     model = _model()
     model.config._attn_implementation = "eager"

@@ -283,14 +283,22 @@ def inkling2_relative_flex_attention(
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
     kernel_options = _kernel_options(query.dtype, query.device)
+    # One view per row whose backward joins the rows' gradients in one copy: a slice's backward writes a zero tensor
+    # of the whole batch per row, which the autograd engine then sums. A lone row is a view of the whole tensor in its
+    # own strides, like the split rows, whose backward copies nothing.
+    inputs = (query, key, value, position_bias)
+    if batch == 1:
+        rows = [tuple(t.expand_as(t) for t in inputs)]
+    else:
+        rows = list(zip(*(t.split(1) for t in inputs), strict=True))
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
-        for row, block_mask in enumerate(block_masks):
+        for (row_query, row_key, row_value, row_bias), block_mask in zip(rows, block_masks, strict=True):
             out, aux = _compiled_flex(
-                query[row : row + 1],
-                key[row : row + 1],
-                value[row : row + 1],
-                score_mod=_relative_score_mod(position_bias[row : row + 1]),
+                row_query,
+                row_key,
+                row_value,
+                score_mod=_relative_score_mod(row_bias),
                 block_mask=block_mask,
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],

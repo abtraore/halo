@@ -104,8 +104,8 @@ def check_packed_documents_stay_apart(family: str = "inkling2_text") -> None:
 
 
 def check_a_warmed_bf16_model_compiles_nothing(family: str = "inkling2_text") -> None:
-    """In bf16 the kernel takes the tiles of the GPU's SM major, which the warm-up compiles: training and scoring a
-    packed row and a padded batch afterwards compile nothing."""
+    """In bf16 the kernel takes the tiles of the GPU's SM major, which the warm-up compiles on one row: training and
+    scoring afterwards compile nothing, on one row or two, shorter than the kernel's shortest row or longer."""
     model = _model(family).to(torch.bfloat16)
     _use(model, INKLING2_RELATIVE_FLEX)
     generator = torch.Generator(device=DEV).manual_seed(3)
@@ -113,13 +113,18 @@ def check_a_warmed_bf16_model_compiles_nothing(family: str = "inkling2_text") ->
     def ids(*shape):
         return torch.randint(3, model.config.vocab_size, shape, device=DEV, generator=generator)
 
-    padded = ids(2, SEVERAL_TILES)
-    attention_mask = torch.ones_like(padded)
-    attention_mask[1, :7] = 0
+    def padded(length):
+        input_ids = ids(2, length)
+        attention_mask = torch.ones_like(input_ids)
+        attention_mask[1, :7] = 0
+        return {"input_ids": input_ids, "attention_mask": attention_mask}
+
     position_ids = torch.cat([torch.arange(n, device=DEV) for n in DOCUMENTS]).unsqueeze(0)
     rows = (
         {"input_ids": ids(1, sum(DOCUMENTS)), "position_ids": position_ids},
-        {"input_ids": padded, "attention_mask": attention_mask},
+        {"input_ids": ids(1, SEVERAL_TILES)},
+        padded(SEVERAL_TILES),
+        padded(sum(DOCUMENTS)),
     )
     torch._dynamo.reset()
     warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16)
