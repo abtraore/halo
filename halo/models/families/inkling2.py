@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router at the run dtype,
-the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each
-packed document, the block and message attention residuals on Triton kernels behind ``HALO_ATTENTION_RESIDUAL_KERNELS``
-or as plain matmuls, and Mini's message gates on Triton kernels behind ``HALO_MESSAGE_GATE_KERNELS`` or eagerly at the
-run dtype."""
+the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at each packed
+document's start, the attention output's sigmoid gate on the fused GLU kernels, the attention residuals on Triton
+kernels behind ``HALO_ATTENTION_RESIDUAL_KERNELS`` or as plain matmuls, and Mini's message gates on Triton kernels
+behind ``HALO_MESSAGE_GATE_KERNELS`` or eagerly at the run dtype."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from halo.kernels.attention_residual import (
     attention_residual,
     warm_attention_residual_kernels,
 )
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.message_gate import MAX_RANK, message_gate, warm_message_gate_kernels
 from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
@@ -43,6 +44,8 @@ UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
+UPSTREAM_GATED_OUTPUT_PROJECTION_FORWARD = inkling2_modeling.Inkling2GatedOutputProjection.forward
+UPSTREAM_LOOP_GATED_OUTPUT_PROJECTION_FORWARD = inkling2_loop_modeling.Inkling2LoopGatedOutputProjection.forward
 
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
@@ -53,6 +56,11 @@ _ATTENTION_RESIDUALS = (
     inkling2_loop_modeling.Inkling2LoopBlockAttentionResidual,
     inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual,
 )
+_GATED_OUTPUT_PROJECTIONS = (
+    inkling2_modeling.Inkling2GatedOutputProjection,
+    inkling2_loop_modeling.Inkling2LoopGatedOutputProjection,
+)
+_SIGMOID_GATE = GluCombine.sigmoid()
 # The release's weightless norms. A subclass that holds nothing counts as one: the Liger role's runs the same
 # normalization on torch's fused kernel, and a subclass that changed the normalization would have to be refused here.
 _WEIGHTLESS_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
@@ -182,6 +190,22 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     # [..., blocks, queries], normalized over the blocks
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+
+
+def _gated_output_projection_forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    """Upstream's ``linear(sigmoid(gate_proj(hidden_states)) * attn_output)``, the sigmoid and the product in fp32 and
+    rounded to the attention output's dtype. The fused GLU kernels' sigmoid combine computes them in one launch each
+    way where the gate and the attention output are plain tensors of one shape and dtype, as a run's are; its eager
+    form, on the CPU or under ``HALO_FUSED_GLU=0``, is upstream's."""
+    gate = self.gate_proj(hidden_states)
+    if (
+        type(gate) is torch.Tensor
+        and type(attn_output) is torch.Tensor
+        and gate.dtype == attn_output.dtype
+        and gate.shape == attn_output.shape
+    ):
+        return self.linear(_SIGMOID_GATE(gate, attn_output))
+    return self.linear((attn_output.float() * torch.sigmoid(gate.float())).to(attn_output.dtype))
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -509,6 +533,34 @@ def warm_attention_residuals(model: nn.Module) -> None:
             warm_attention_residual_kernels(device, *layout)
 
 
+def gated_output_projection_layouts(model: nn.Module) -> set[tuple]:
+    """``(device, dtype, width)`` of each attention output gate of ``model``: the gate projection's output and the
+    attention output, in each run dtype (:func:`_run_dtypes`)."""
+    projections = [module for module in model.modules() if isinstance(module, _GATED_OUTPUT_PROJECTIONS)]
+    if not projections:
+        return set()
+    run_dtypes = _run_dtypes(model)
+    return {
+        (module.linear.weight.device, dtype, module.gate_proj.out_features)
+        for module, dtype in itertools.product(projections, run_dtypes)
+    }
+
+
+def warm_gated_output_projections(model: nn.Module) -> None:
+    """Compile the sigmoid combine each CUDA attention output gate of ``model`` runs, forward and backward, as
+    :func:`warm_attention_residuals` does for the residuals. A combine's binary depends on the width and dtype, not on
+    the row count, so one row compiles what every step runs. Rank-local, no collective; a no-op with
+    ``HALO_FUSED_GLU=0``."""
+    if not fused_glu_enabled() or not torch.cuda.is_available():
+        return
+    for device, dtype, width in sorted(gated_output_projection_layouts(model), key=str):
+        if device.type == "cuda":
+            gate = torch.zeros(1, width, device=device, dtype=dtype, requires_grad=True)
+            attn_output = torch.zeros(1, width, device=device, dtype=dtype, requires_grad=True)
+            out = _SIGMOID_GATE(gate, attn_output)
+            torch.autograd.grad(out, (gate, attn_output), torch.ones_like(out))
+
+
 def message_gate_layouts(model: nn.Module) -> set[tuple]:
     """``(device, hidden dtype, message dtype, down dtype, gate dtype, hidden size, rank)`` of each message gate of
     ``model`` that can run on the kernels: with its projections in bf16, or with bf16 among the run dtypes
@@ -571,9 +623,15 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(
+        cls("GatedOutputProjection").forward,
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
+    patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
     patch_layer_forward(
         cls("RelativePositionBias"), _relative_position_bias_forward(upstream["relative_position_bias"])
     )
@@ -587,8 +645,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of the attention residual and
-    message gate kernels."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of the attention output gates',
+    the attention residuals' and the message gates' kernels."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
@@ -611,5 +669,6 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
+    register_kernel_warmup(warm_gated_output_projections)
     register_kernel_warmup(warm_attention_residuals)
     register_kernel_warmup(warm_message_gates)

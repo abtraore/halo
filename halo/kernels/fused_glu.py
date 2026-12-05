@@ -1,6 +1,7 @@
-"""Fused GLU combines for MoE expert compute: one row-strided Triton kernel pair serves SiLU, tanh-GELU, the clamped
-SwiGLU family and Inkling 2's softcapped SwiGLU. :meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection
-in place and returns its gradient as one buffer, so the expert path copies on neither side of the activation."""
+"""Fused GLU combines: one row-strided Triton kernel pair serves the MoE experts' SiLU, tanh-GELU, clamped SwiGLU
+family and Inkling 2's softcapped SwiGLU, and the sigmoid gate on Inkling 2's attention output.
+:meth:`GluCombine.packed` reads a fused ``[gate | up]`` projection in place and returns its gradient as one buffer, so
+the expert path copies on neither side of the activation."""
 
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ _SILU = 0
 _GELU_TANH = 1
 _CLAMPED_SILU = 2  # alpha-scaled SiLU with the clamps of the GptOss/DeepSeek-V4/Step-3.7 family
 _SOFTCAPPED_SILU = 3  # Inkling 2's SwiGLU, whose tanh softcaps bound the linear gate factor and up
+_SIGMOID = 4  # Inkling 2's attention output gate, the original GLU's sigmoid(gate) * up
 
 # torch's tanh-GELU, 0.5*x*(1 + tanh(sqrt(2/pi)*(x + k*x^3))); ``tl.constexpr`` because a ``@triton.jit``
 # body reads only constexpr module globals.
@@ -100,6 +102,11 @@ def softcapped_silu_mul_eager(
     return (capped_gate * torch.sigmoid(gate) * capped_up).to(out_dtype)
 
 
+def sigmoid_mul_eager(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Inkling 2's attention output gate, in fp32 as its release computes it."""
+    return (torch.sigmoid(gate.float()) * up.float()).to(gate.dtype)
+
+
 def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
     """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
     on the Gemma 4 and Qwen/GLM expert widths."""
@@ -172,9 +179,11 @@ def _glu_fwd_kernel(
         elif ACTIVATION == 2:
             activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
             out = activated * up_g
-        else:
+        elif ACTIVATION == 3:
             capped_gate, sigmoid, capped_up, _, _ = _softcapped_glu_terms(gate, up, gate_softcap, up_softcap)
             out = capped_gate * sigmoid * capped_up
+        else:
+            out = tl.sigmoid(gate) * up
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
@@ -229,13 +238,17 @@ def _glu_bwd_kernel(
             gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
             dgate = dout * up_g * dglu * gate_in
             dup = dout * activated * up_in
-        else:
+        elif ACTIVATION == 3:
             capped_gate, sigmoid, capped_up, tanh_gate, tanh_up = _softcapped_glu_terms(
                 gate, up, gate_softcap, up_softcap
             )
             gated = capped_gate * sigmoid
             dgate = dout * capped_up * ((1.0 - tanh_gate * tanh_gate) * sigmoid + gated * (1.0 - sigmoid))
             dup = dout * gated * (1.0 - tanh_up * tanh_up)
+        else:
+            sigmoid = tl.sigmoid(gate)
+            dgate = dout * up * (sigmoid * (1.0 - sigmoid))
+            dup = dout * sigmoid
         tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
@@ -375,8 +388,15 @@ class GluCombine:
         """Inkling 2 and Inkling-2-Mini (``softcapped_silu_mul_eager``)."""
         return cls(_SOFTCAPPED_SILU, gate_softcap=float(gate_softcap), up_softcap=float(up_softcap))
 
+    @classmethod
+    def sigmoid(cls) -> GluCombine:
+        """Inkling 2's and Inkling-2-Mini's attention output gate (``sigmoid_mul_eager``)."""
+        return cls(_SIGMOID)
+
     @property
     def name(self) -> str:
+        if self.activation == _SIGMOID:
+            return "sigmoid"
         if self.activation == _SOFTCAPPED_SILU:
             return "softcapped_silu"
         if self.activation != _CLAMPED_SILU:
@@ -396,6 +416,8 @@ class GluCombine:
         return self._eager(*gate_up.chunk(2, dim=-1))
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if self.activation == _SIGMOID:
+            return sigmoid_mul_eager(gate, up)
         if self.activation == _SOFTCAPPED_SILU:
             return softcapped_silu_mul_eager(gate, up, self.gate_softcap, self.up_softcap)
         if self.activation == _SILU:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Fused MoE GLU kernels match their eager references, forward and backward.
+"""Fused GLU kernels match their eager references, forward and backward.
 
 The variants run in one process because that is where a constexpr keyed to the wrong combine, or a compilation reused
 across two of them, shows.
@@ -17,6 +17,7 @@ from halo.kernels.fused_glu import (
     clamped_silu_mul_eager,
     gelu_tanh_mul_eager,
     gptoss_glu_eager,
+    sigmoid_mul_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
     softcapped_silu_mul_eager,
@@ -28,7 +29,11 @@ from tests.common.rank_log import log
 DIM, ALPHA, LIMIT = 2880, 1.702, 7.0
 # Device memory the int64-offset case needs to hold its >2**31-element tensors.
 LARGE_NUMEL_MIN_GIB = 110
-STANDARD_PAIRS = ((GluCombine.silu(), silu_mul_eager), (GluCombine.gelu_tanh(), gelu_tanh_mul_eager))
+STANDARD_PAIRS = (
+    (GluCombine.silu(), silu_mul_eager),
+    (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+    (GluCombine.sigmoid(), sigmoid_mul_eager),
+)
 STANDARD_DTYPE_TOLS = ((torch.float32, 1e-4), (torch.bfloat16, 5e-2))
 
 
@@ -286,6 +291,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         GluCombine.clamped_silu(LIMIT, clamp_activated=True): silu_then_clamp_mul_eager(gate, up, LIMIT),
         GluCombine.gptoss(ALPHA, LIMIT): gptoss_glu_eager(gate, up, ALPHA, LIMIT),
         GluCombine.softcapped_silu(4.0, 25.0): softcapped_silu_mul_eager(gate, up, 4.0, 25.0),
+        GluCombine.sigmoid(): sigmoid_mul_eager(gate, up),
     }
     assert {combine.name for combine in eager_forms} == {
         "silu",
@@ -294,6 +300,7 @@ def test_the_switch_runs_every_combine_eagerly_on_cuda():
         "silu_then_clamp",
         "gptoss",
         "softcapped_silu",
+        "sigmoid",
     }
 
     def no_kernel(*_args):
@@ -313,16 +320,15 @@ def _compiled_binaries(kernel) -> int:
     return len(kernel.device_caches[torch.cuda.current_device()][0])
 
 
-def test_one_compile_serves_every_row_count():
+def test_one_compile_serves_every_row_count(combine: GluCombine, width: int):
     """The EP dispatch's row count changes every step, and its class (1, a multiple of 16, neither) must not select a
-    new binary."""
-    width = 704
+    new binary, so a warm-up on one row compiles what every row count runs."""
     kernels = (fused_glu._glu_fwd_kernel, fused_glu._glu_bwd_kernel)
 
     def run(rows: int) -> None:
         gate = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         up = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        GluCombine.silu()(gate, up).sum().backward()
+        combine(gate, up).sum().backward()
 
     # Start from an empty cache so a row count selecting its own binary shows as a new entry.
     for kernel in kernels:
@@ -400,7 +406,13 @@ def run(ctx) -> dict:
         "up_plus_one_is_all_that_separates_the_two_pre_activation_variants",
         test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants,
     )
-    record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
+    # 3072, Inkling-2-Mini's attention output width (24 heads of 128).
+    for combine, width in ((GluCombine.silu(), 704), (GluCombine.sigmoid(), 3072)):
+        record_check(
+            checks,
+            f"one_compile_serves_every_row_count[{combine.name}]",
+            lambda: test_one_compile_serves_every_row_count(combine, width),
+        )
     record_check(
         checks, "the_switch_runs_every_combine_eagerly_on_cuda", test_the_switch_runs_every_combine_eagerly_on_cuda
     )
