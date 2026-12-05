@@ -1,10 +1,13 @@
 #!/usr/bin/env python
 """Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
-residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+residual, 8,192 tokens, one and three queries: the toolkit's forward, on the attention residual kernels and as matmuls,
+matches upstream's residual, which transformers 5.24 runs as the eager attention, and peaks no higher in its forward
+and backward."""
 
+import os
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
@@ -15,6 +18,7 @@ from tests.common.rank_log import log
 
 DEV = "cuda"
 HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
+KNOB = "HALO_ATTENTION_RESIDUAL_KERNELS"
 
 
 def _scored(forward, module, block_states, partial, probe):
@@ -44,22 +48,33 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     partial = torch.randn(1, TOKENS, HIDDEN, device=DEV, generator=generator).requires_grad_()
     probe = torch.randn(num_queries, 1, TOKENS, HIDDEN, device=DEV, generator=generator)
     runs = {}
-    for name, forward in (
-        ("upstream", UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD),
-        ("toolkit", _block_attention_residual_forward),
+    for name, forward, kernels in (
+        ("upstream", UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, "0"),
+        ("matmuls", _block_attention_residual_forward, "0"),
+        ("kernels", _block_attention_residual_forward, "1"),
     ):
-        _scored(forward, module, block_states, partial, probe)
-        runs[name] = _scored(forward, module, block_states, partial, probe)
-    upstream, toolkit = runs["upstream"], runs["toolkit"]
+        with mock.patch.dict(os.environ, {KNOB: kernels}):
+            _scored(forward, module, block_states, partial, probe)
+            runs[name] = _scored(forward, module, block_states, partial, probe)
+    upstream = runs.pop("upstream")
     log(
         f"  {num_queries} queries, {TOKENS:,} tokens fwd+bwd: upstream {upstream[2] * 1e3:.1f} ms / {upstream[3]:.2f} "
-        f"GiB peak, toolkit {toolkit[2] * 1e3:.1f} ms / {toolkit[3]:.2f} GiB peak"
+        "GiB peak, " + ", ".join(f"{name} {run[2] * 1e3:.1f} ms / {run[3]:.2f} GiB peak" for name, run in runs.items())
     )
-    torch.testing.assert_close(toolkit[0], upstream[0], rtol=1e-4, atol=1e-4)
-    # The block states' gradient is bf16: the two fp32 sums round to neighbouring values.
-    torch.testing.assert_close(toolkit[1][0], upstream[1][0], rtol=1e-2, atol=2e-2)
-    torch.testing.assert_close(toolkit[1][1], upstream[1][1], rtol=1e-4, atol=1e-4)
-    assert toolkit[3] <= upstream[3], f"the toolkit residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
+    for name, toolkit in runs.items():
+        torch.testing.assert_close(
+            toolkit[0], upstream[0], rtol=1e-4, atol=1e-4, msg=lambda m, name=name: f"{name}: {m}"
+        )
+        # The block states' gradient is bf16: the two fp32 sums round to neighbouring values.
+        torch.testing.assert_close(
+            toolkit[1][0], upstream[1][0], rtol=1e-2, atol=2e-2, msg=lambda m, name=name: f"{name}: {m}"
+        )
+        torch.testing.assert_close(
+            toolkit[1][1], upstream[1][1], rtol=1e-4, atol=1e-4, msg=lambda m, name=name: f"{name}: {m}"
+        )
+        assert toolkit[3] <= upstream[3], (
+            f"the {name} residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
+        )
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
