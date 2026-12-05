@@ -1,7 +1,7 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, KV-cache decoding, the sinks' knob and their torch operations off CUDA, the
-warm-up's coverage of the first training and scoring rows, the family's short convolutions on packed rows, and the
-resolver's choice of the kernel."""
+eager path on padded and packed rows, KV-cache decoding, the sinks' knob and their torch operations off CUDA, the tiles
+per SM major, the warm-up's coverage of the first training and scoring rows, the family's short convolutions on packed
+rows, and the resolver's choice of the kernel."""
 
 from __future__ import annotations
 
@@ -335,6 +335,24 @@ def test_off_cuda_the_sinks_apply_in_torch_operations():
     with kernel_on_cpu(), mock.patch.object(kernel, "apply_sinks", side_effect=AssertionError("the sink kernels ran")):
         flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
     assert _gap(flex, eager) < TOLERANCE
+
+
+@pytest.mark.parametrize("major", [9, 10, 12])
+def test_a_16_bit_call_takes_the_tiles_of_its_sm_major(major):
+    """Hopper and SM100 keep the backward tiles alone, SM120 also sets the forward's, and an fp32 call keeps
+    FlexAttention's defaults. Each tile divides the block mask's, as FlexAttention requires."""
+    cuda = torch.device("cuda", 0)
+    with mock.patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)):
+        options = kernel._kernel_options(torch.bfloat16, cuda)
+        assert kernel._kernel_options(torch.float32, cuda) is None
+    assert (options is kernel._KERNEL_OPTIONS) == (major != 12)
+    assert ("fwd_BLOCK_N" in options) == (major == 12)
+    assert all(kernel._TILE % size == 0 for name, size in options.items() if "BLOCK" in name), options
+
+
+def test_a_cpu_call_takes_the_backward_tiles_without_asking_for_a_capability():
+    with mock.patch.object(torch.cuda, "get_device_capability", side_effect=AssertionError("a CPU call asked")):
+        assert kernel._kernel_options(torch.bfloat16, torch.device("cpu")) is kernel._KERNEL_OPTIONS
 
 
 def _train_only_output_projections(model) -> None:

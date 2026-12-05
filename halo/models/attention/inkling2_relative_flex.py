@@ -39,6 +39,25 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+# Tuned per SM major at Inkling 2's head width of 128; any other takes ``_KERNEL_OPTIONS``. On SM120 the forward's
+# default tile, 128 queries by 64 keys in two stages, takes twice as long as 64 by 128 in one stage at Inkling-2-Mini's
+# shape. The backward's tiles of 16 queries and keys in two stages accumulate in the same 16-row steps as the 32-row
+# ones, so under the same forward tile they keep those tiles' gradient bits, and take 12% off a full layer's forward
+# and backward at 16,384 tokens.
+_SM_KERNEL_OPTIONS = {
+    12: {
+        "fwd_BLOCK_M": 64,
+        "fwd_BLOCK_N": 128,
+        "fwd_num_stages": 1,
+        "fwd_num_warps": 8,
+        "bwd_BLOCK_M1": 16,
+        "bwd_BLOCK_N1": 64,
+        "bwd_BLOCK_M2": 64,
+        "bwd_BLOCK_N2": 16,
+        "bwd_num_stages": 2,
+        "bwd_num_warps": 4,
+    },
+}
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -120,6 +139,14 @@ def _row_block_masks(
     ]
     cache[key] = (padding_mask, block_masks)
     return block_masks
+
+
+def _kernel_options(dtype: torch.dtype, device: torch.device) -> dict[str, int] | None:
+    """FlexAttention's default tiles for fp32 inputs, else the tiles of the device's SM major."""
+    if dtype == torch.float32:
+        return None
+    major = torch.cuda.get_device_capability(device)[0] if device.type == "cuda" else None
+    return _SM_KERNEL_OPTIONS.get(major, _KERNEL_OPTIONS)
 
 
 def _relative_score_mod(position_bias: torch.Tensor):
@@ -255,6 +282,7 @@ def inkling2_relative_flex_attention(
         query, key, value, position_bias = (
             t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value, position_bias)
         )
+    kernel_options = _kernel_options(query.dtype, query.device)
     outputs, normalizers = [], []
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         for row, block_mask in enumerate(block_masks):
@@ -267,7 +295,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=kernel_options,
             )
             outputs.append(out)
             normalizers.append(aux.lse)

@@ -1,12 +1,13 @@
 #!/usr/bin/env python
 """Inkling 2 on ``inkling2_relative_flex``: the tiny model's logits and parameter gradients match the eager path on a
-batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and at 300
-tokens; a packed row of three documents scores each document as that document alone, in its logits and its gradients;
-the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 tokens;
-one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
-at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
+batch whose rows outrun the sliding window and the relative extent and one of which is left-padded, at 48 and 300
+tokens; a packed row of three documents scores each document as that document alone; the tiny Inkling-2-Mini, whose
+looped layers run three times, does both at 48 tokens; both, warmed in bf16, compile nothing on their first rows; one
+Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and at
+2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
 import time
+from unittest import mock
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
@@ -15,6 +16,7 @@ from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
+    warm_inkling2_relative_flex_kernels,
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -99,6 +101,35 @@ def check_packed_documents_stay_apart(family: str = "inkling2_text") -> None:
     assert grad_gap < TOLERANCE, (
         f"{name} gradient of the packed row differs from the documents alone by {grad_gap:.2e}"
     )
+
+
+def check_a_warmed_bf16_model_compiles_nothing(family: str = "inkling2_text") -> None:
+    """In bf16 the kernel takes the tiles of the GPU's SM major, which the warm-up compiles: training and scoring a
+    packed row and a padded batch afterwards compile nothing."""
+    model = _model(family).to(torch.bfloat16)
+    _use(model, INKLING2_RELATIVE_FLEX)
+    generator = torch.Generator(device=DEV).manual_seed(3)
+
+    def ids(*shape):
+        return torch.randint(3, model.config.vocab_size, shape, device=DEV, generator=generator)
+
+    padded = ids(2, SEVERAL_TILES)
+    attention_mask = torch.ones_like(padded)
+    attention_mask[1, :7] = 0
+    position_ids = torch.cat([torch.arange(n, device=DEV) for n in DOCUMENTS]).unsqueeze(0)
+    rows = (
+        {"input_ids": ids(1, sum(DOCUMENTS)), "position_ids": position_ids},
+        {"input_ids": padded, "attention_mask": attention_mask},
+    )
+    torch._dynamo.reset()
+    warm_inkling2_relative_flex_kernels(model, dtype=torch.bfloat16)
+    with mock.patch.object(torch._dynamo.config, "error_on_recompile", True):
+        for row in rows:
+            for train in (True, False):
+                with torch.set_grad_enabled(train):
+                    logits = model(**row, use_cache=False).logits
+                if train:
+                    logits.float().square().mean().backward()
 
 
 class _Layer(torch.nn.Module):
@@ -189,7 +220,7 @@ def check_speed_and_memory() -> None:
 
 def check_bf16_against_fp64() -> None:
     """One full-attention call at Inkling-2-Small's head shape (48 query and 8 KV heads of 128, relative extent 1024),
-    2,048 tokens. The bf16 kernel call takes ``_KERNEL_OPTIONS``, which the fp32 tiny model does not reach."""
+    2,048 tokens. The bf16 kernel call takes its SM major's tiles, which the fp32 tiny model does not reach."""
     heads, kv_heads, head_dim, extent, length = 48, 8, 128, 1024, 2048
     generator = torch.Generator(device=DEV).manual_seed(4)
     shapes = {
@@ -240,6 +271,12 @@ def run(ctx) -> dict:
     record_check(checks, "mini_matches_eager", lambda: check_matches_eager(family="inkling2_loop_text"))
     record_check(
         checks, "mini_packed_documents_stay_apart", lambda: check_packed_documents_stay_apart("inkling2_loop_text")
+    )
+    record_check(checks, "warmed_bf16_compiles_nothing", check_a_warmed_bf16_model_compiles_nothing)
+    record_check(
+        checks,
+        "mini_warmed_bf16_compiles_nothing",
+        lambda: check_a_warmed_bf16_model_compiles_nothing("inkling2_loop_text"),
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
