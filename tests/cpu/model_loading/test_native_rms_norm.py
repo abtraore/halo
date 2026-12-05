@@ -14,6 +14,8 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
 from transformers.models.glm4_moe_lite.modeling_glm4_moe_lite import Glm4MoeLiteRMSNorm
 from transformers.models.glm5_next.modeling_glm5_next import Glm5NextTextRMSNormGated
 from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
+from transformers.models.inkling2.modeling_inkling2 import Inkling2UnweightedRMSNorm
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopUnweightedRMSNorm
 from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
@@ -27,6 +29,7 @@ from halo.model_loading.liger.fused_modules import (
     fused_gated_rms_norm_forward,
     native_rms_norm_forward,
 )
+from tests.common.liger_appliers import build_norm
 from tests.common.models import TINY_LAGUNA_CONFIG, TINY_QWEN35_MOE_CONFIG
 
 NativeNorm = _native_rms_norm_class(Gemma4RMSNorm, casting_mode="gemma")
@@ -57,6 +60,26 @@ def test_native_norm_matches_eager(with_scale, act_dtype, weight_dtype):
     torch.testing.assert_close(x_native.grad, x_eager.grad, **tol)
     if with_scale:
         torch.testing.assert_close(native.weight.grad, eager.weight.grad, **tol)
+
+
+@pytest.mark.parametrize("norm_cls", [Inkling2UnweightedRMSNorm, Inkling2LoopUnweightedRMSNorm])
+@pytest.mark.parametrize("casting_mode", ["llama", "gemma"])
+@pytest.mark.parametrize("act_dtype", [torch.bfloat16, torch.float32])
+def test_a_weightless_norm_class_matches_eager(norm_cls, casting_mode, act_dtype):
+    """A class with no ``weight`` normalizes in fp32 and casts back once, in either mode, as Inkling 2's does."""
+    torch.manual_seed(0)
+    eager = norm_cls(eps=1e-6)
+    native = _native_rms_norm_class(norm_cls, casting_mode=casting_mode)(eps=1e-6)
+    x = (torch.randn(5, 7, 96) * 3).to(act_dtype)
+    x_eager, x_native = x.clone().requires_grad_(), x.clone().requires_grad_()
+    grad = torch.randn(5, 7, 96).to(act_dtype)
+    out_eager, out_native = eager(x_eager), native(x_native)
+    out_eager.backward(grad)
+    out_native.backward(grad)
+    assert out_native.dtype == out_eager.dtype == act_dtype
+    tol = {"rtol": 1e-5, "atol": 1e-5} if act_dtype == torch.float32 else {"rtol": 2e-2, "atol": 2e-2}
+    torch.testing.assert_close(out_native, out_eager, **tol)
+    torch.testing.assert_close(x_native.grad, x_eager.grad, **tol)
 
 
 def _compare(eager, native, act_dtype):
@@ -126,11 +149,13 @@ def test_the_applier_installs_each_familys_casting_mode(spec):
     torch.manual_seed(0)
     x = (torch.randn(64, 96) * 3).to(torch.bfloat16)
     for name in spec.rms_norm:
-        eager_cls = getattr(module, name)
-        eager = eager_cls(96, 1e-6).to(torch.bfloat16)
-        installed = getattr(staged, name)(96, 1e-6).to(torch.bfloat16)
+        eager_cls, installed_cls = getattr(module, name), getattr(staged, name)
+        assert installed_cls is not eager_cls, f"{name}: the applier installed no native norm"
+        eager = build_norm(eager_cls, 96, 1e-6).to(torch.bfloat16)
+        if not hasattr(eager, "weight"):
+            continue  # no multiply for a mode to order; test_a_weightless_norm_class_matches_eager covers it
+        installed = installed_cls(96, 1e-6).to(torch.bfloat16)
         other = _native_rms_norm_class(eager_cls, casting_mode=other_mode)(96, 1e-6).to(torch.bfloat16)
-        assert type(installed) is not eager_cls, f"{name}: the applier installed no native norm"
         with torch.no_grad():
             eager.weight.uniform_(0.3, 3.0)
             installed.weight.copy_(eager.weight)
