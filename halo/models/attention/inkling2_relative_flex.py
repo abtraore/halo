@@ -1,7 +1,7 @@
 """The ``inkling2_relative_flex`` attention: Inkling 2's attention layers on compiled FlexAttention, the relative
 logits read per score at their compact ``[batch, heads, q_len, rel_extent]`` size, the sinks applied from the softmax
-normalizer, and causality, the sliding window, padding and packed documents in one block mask per row and forward. A
-KV-cache decode step runs the eager attention."""
+normalizer on Triton kernels behind ``HALO_ATTENTION_SINK_KERNELS``, and causality, the sliding window, padding and
+packed documents in one block mask per row and forward. A KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
@@ -14,6 +14,11 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.env import env_flag
+from halo.kernels.attention_sinks import apply_sinks, apply_sinks_eager
+from halo.log import warn_once
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +45,8 @@ _TILE = 128
 # Dynamo specializes an axis of size 1, so every call is one row of more than one tile: a batch runs row by row, and a
 # shorter row is padded to this length.
 _MIN_ROW_LENGTH = _TILE + 1
+# A CPU or empty call runs the sinks in torch operations without a warning.
+_EXPECTED_SINK_FALLBACK = "a CPU or empty call"
 
 # Every call has one shape family per attention signature (heads, widths, relative extent and scaling of the layer; all
 # inputs requiring grad or none), so it compiles twice per signature, a training and a forward-only graph, both at
@@ -47,6 +54,7 @@ _MIN_ROW_LENGTH = _TILE + 1
 _compiled_flex = torch.compile(flex_attention, dynamic=True)
 # Compiled, the mask function fuses into the block reduction, so no dense ``[q_len, kv_len]`` mask is built.
 _compiled_block_mask = torch.compile(create_block_mask, dynamic=True)
+_warned_sink_fallbacks: set[str] = set()
 
 
 class _WarmupCall(NamedTuple):
@@ -127,6 +135,42 @@ def _relative_score_mod(position_bias: torch.Tensor):
     return score_mod
 
 
+def uses_attention_sink_kernels() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_ATTENTION_SINK_KERNELS", True)
+
+
+def _sink_unfusable_reason(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> str | None:
+    """Why the sink kernels cannot run this call, or ``None``."""
+    if not out.is_cuda or sinks.numel() == 0:
+        return _EXPECTED_SINK_FALLBACK
+    if lse.dtype != torch.float32:
+        return f"a normalizer in {lse.dtype}, not fp32"
+    if tuple(sinks.shape) != (out.shape[0], out.shape[1], length, 1):
+        return "sink logits that are not one per query"
+    return None
+
+
+def _apply_sinks(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, length: int) -> torch.Tensor:
+    """:func:`~halo.kernels.attention_sinks.apply_sinks` where the knob is on and the call can run on the kernels: on
+    CUDA, with an fp32 normalizer, as FlexAttention gives bf16, fp16 and fp32 calls, and a sink logit per query. Else
+    the same in torch operations. A call that the knob would take but that cannot run logs its reason once on rank 0."""
+    if not uses_attention_sink_kernels():
+        return apply_sinks_eager(out, lse, sinks, length)
+    reason = _sink_unfusable_reason(out, lse, sinks, length)
+    if reason is None:
+        return apply_sinks(out, lse, sinks, length)
+    if reason != _EXPECTED_SINK_FALLBACK and is_global_main_process():
+        warn_once(
+            logger,
+            _warned_sink_fallbacks,
+            reason,
+            "Inkling 2's attention sinks run in torch operations on calls with %s.",
+            reason,
+        )
+    return apply_sinks_eager(out, lse, sinks, length)
+
+
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
     """The 2D padding mask the kernel reads on a full-sequence forward, as a varlen flash kernel takes it (the documents
     come off ``position_ids``); the eager mask on a KV-cache decode step, which the eager attention runs."""
@@ -154,7 +198,8 @@ def inkling2_relative_flex_attention(
     The ``score_mod`` adds the bias entry at each score's distance, none at or past ``rel_extent``, so no
     ``[q_len, kv_len]`` bias or score plane is built. The sink column, logit ``sink`` and value zero, takes the share
     ``exp(sink) / (exp(lse) + exp(sink))`` of the softmax mass, so the output is the sink-free attention scaled by
-    ``sigmoid(lse - sink)``.
+    ``sigmoid(lse - sink)``. That scaling, the cast to the output's dtype and the layout the output projection reads
+    run in one kernel forward and one backward (:func:`_apply_sinks`).
 
     A KV-cache decode step (fewer queries than keys) arrives with the eager mask and the dense relative bias, and runs
     the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
@@ -226,12 +271,9 @@ def inkling2_relative_flex_attention(
             )
             outputs.append(out)
             normalizers.append(aux.lse)
-    out = torch.cat(outputs)[:, :, :length]
-    lse = torch.cat(normalizers)[:, :, :length]
-    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    out = torch.cat(outputs) if len(outputs) > 1 else outputs[0]
+    lse = torch.cat(normalizers) if len(normalizers) > 1 else normalizers[0]
+    return _apply_sinks(out, lse, sinks, length), None
 
 
 def register_inkling2_relative_flex() -> str:
@@ -263,7 +305,7 @@ def warm_inkling2_relative_flex_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
     """Compile the block-mask graph and, per attention signature of the model, the training and forward-only graphs,
-    so no rank compiles one mid-run. Rank-local; the caller fences it."""
+    and with them the sink kernels at ``dtype``, so no rank compiles one mid-run. Rank-local; the caller fences it."""
     calls = _warmup_calls(model)
     if not calls:
         return

@@ -1,6 +1,7 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, KV-cache decoding, the warm-up's coverage of the first training and scoring
-rows, the family's short convolutions on packed rows, and the resolver's choice of the kernel."""
+eager path on padded and packed rows, KV-cache decoding, the sinks' knob and their torch operations off CUDA, the
+warm-up's coverage of the first training and scoring rows, the family's short convolutions on packed rows, and the
+resolver's choice of the kernel."""
 
 from __future__ import annotations
 
@@ -318,6 +319,22 @@ def test_generation_decodes_on_the_eager_attention():
     assert torch.equal(flex, eager)
     prefill = [(kernel._MIN_ROW_LENGTH,) * 2] * (2 * model.config.num_hidden_layers)
     assert calls == prefill, "the prefill alone runs the compiled kernel, each row padded past one tile"
+
+
+def test_the_sink_kernels_are_on_unless_the_knob_is_0(monkeypatch):
+    monkeypatch.delenv("HALO_ATTENTION_SINK_KERNELS", raising=False)
+    assert kernel.uses_attention_sink_kernels()
+    monkeypatch.setenv("HALO_ATTENTION_SINK_KERNELS", "0")
+    assert not kernel.uses_attention_sink_kernels()
+
+
+def test_off_cuda_the_sinks_apply_in_torch_operations():
+    model = _model()
+    input_ids = _ids(model, 2, LENGTH)
+    eager = _logits(model, "eager", input_ids)
+    with kernel_on_cpu(), mock.patch.object(kernel, "apply_sinks", side_effect=AssertionError("the sink kernels ran")):
+        flex = _logits(model, INKLING2_RELATIVE_FLEX, input_ids)
+    assert _gap(flex, eager) < TOLERANCE
 
 
 def _train_only_output_projections(model) -> None:
