@@ -470,8 +470,13 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        # [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent], stored in that order:
+        # FlexAttention returns the logits' gradient in their layout, and the matmul's backward would copy a transposed
+        # one. matmul folds the copied states into one mm, as it folds upstream's, and returns the logits as a tensor
+        # of their own: the compiled attention guards on its inputs' bases, and the warm-up's logits have none. A
+        # clone, as contiguous() keeps a one-token row's transposed strides, which matmul runs as a bmm where proj is
+        # frozen.
+        return relative_states.transpose(1, 2).clone(memory_format=torch.contiguous_format) @ self.proj
 
     return forward
 

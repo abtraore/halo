@@ -400,12 +400,12 @@ def test_attention_matches_with_the_kernels_off() -> None:
     def tensor(*shape):
         return torch.randn(*shape, device=DEV, generator=generator).to(torch.bfloat16)
 
-    # Laid out as the layers pass them: tokens before heads, transposed.
+    # Laid out as the layers pass them: tokens before heads, transposed, but the relative logits heads first.
     inputs = {
         "query": tensor(1, length, heads, head_dim).transpose(1, 2),
         "key": tensor(1, length, kv_heads, head_dim).transpose(1, 2),
         "value": tensor(1, length, kv_heads, head_dim).transpose(1, 2),
-        "position_bias": tensor(1, length, heads, extent).transpose(1, 2),
+        "position_bias": tensor(1, heads, length, extent),
         "sinks": tensor(1, length, heads).transpose(1, 2).unsqueeze(-1),
     }
     cotangent = tensor(1, length, heads, head_dim)

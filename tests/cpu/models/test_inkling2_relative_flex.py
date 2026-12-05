@@ -1,7 +1,7 @@
 """``inkling2_relative_flex`` off CUDA: its block mask against the dense mask it stands for, its logits against the
-eager path on padded and packed rows, KV-cache decoding, the sinks' knob and their torch operations off CUDA, the tiles
-per SM major, the warm-up's coverage of the first training and scoring rows, the family's short convolutions on packed
-rows, and the resolver's choice of the kernel."""
+eager path on padded and packed rows, the relative logits' layout, KV-cache decoding, the sinks' knob and their torch
+operations off CUDA, the tiles per SM major, the warm-up's coverage of the first training and scoring rows, the
+family's short convolutions on packed rows, and the resolver's choice of the kernel."""
 
 from __future__ import annotations
 
@@ -204,6 +204,47 @@ def test_an_uncached_forward_builds_no_dense_relative_distance():
         _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 1, LENGTH))
     assert len(seen) == model.config.num_hidden_layers
     assert all(d.shape == (LENGTH, LENGTH) and d.untyped_storage().nbytes() == d.element_size() for d in seen)
+
+
+def test_the_kernel_gets_the_relative_logits_stored_heads_first():
+    """FlexAttention returns the logits' gradient heads first, and logits stored in that order take it uncopied."""
+    bias_cls = inkling2_modeling.Inkling2RelativePositionBias
+    patched, seen = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        logits = patched(self, hidden_states, relative_distance, position_ids)
+        batch, length = hidden_states.shape[:2]
+        seen.append((logits, (batch, self.num_heads, length, self.proj.shape[-1])))
+        return logits
+
+    model = _model()
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 2, LENGTH))
+    assert len(seen) == model.config.num_hidden_layers
+    assert all(logits.shape == shape and logits.is_contiguous() and not logits._is_view() for logits, shape in seen)
+
+
+@pytest.mark.parametrize("length", [1, LENGTH])
+def test_the_relative_logits_keep_upstreams_bits(length):
+    """Stored heads first, the logits come from one mm over the rows upstream's matmul folds, a one-token row's
+    included, with ``proj`` frozen as under LoRA, so they keep upstream's bits."""
+    bias_cls = inkling2_modeling.Inkling2RelativePositionBias
+    patched, pairs = bias_cls.forward, []
+
+    def recording(self, hidden_states, relative_distance, position_ids):
+        logits = patched(self, hidden_states, relative_distance, position_ids)
+        states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        pairs.append((logits, (self.norm(states, position_ids) @ self.proj).transpose(1, 2)))
+        return logits
+
+    model = _model()
+    for module in model.modules():
+        if isinstance(module, bias_cls):
+            module.proj.requires_grad_(False)
+    with mock.patch.object(bias_cls, "forward", recording), kernel_on_cpu():
+        _logits(model, INKLING2_RELATIVE_FLEX, _ids(model, 2, length))
+    assert len(pairs) == model.config.num_hidden_layers
+    assert all(torch.equal(ours.view(torch.int32), theirs.contiguous().view(torch.int32)) for ours, theirs in pairs)
 
 
 def test_the_eager_bias_rebuilds_the_distances_upstream_builds():
