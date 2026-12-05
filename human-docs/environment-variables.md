@@ -96,6 +96,8 @@ the default.
     Inkling 2 and Inkling-2-Mini.
   - `HALO_ATTENTION_SINK_KERNELS=0`: the attention sinks of Inkling 2 and
     Inkling-2-Mini.
+  - `HALO_SHORT_CONVOLUTION_KERNELS=0`: the static short convolutions of
+    Inkling 2 and Inkling-2-Mini.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.
