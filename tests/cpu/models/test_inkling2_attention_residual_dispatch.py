@@ -68,7 +68,7 @@ def _states(blocks: int = 3) -> tuple[torch.Tensor, torch.Tensor]:
 
 def _reason(module) -> str | None:
     blocks, partial = _states()
-    return family._unfusable_reason(module, blocks, partial)
+    return family._residual_unfusable_reason(module, blocks, partial)
 
 
 def test_the_knob_is_on_by_default_and_read_per_call(monkeypatch):
@@ -147,7 +147,7 @@ def test_every_unservable_module_names_its_reason(module, mutate, reason):
 
 
 def test_a_servable_call_with_the_knob_off_stays_on_the_matmuls(module, monkeypatch):
-    monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
+    monkeypatch.setattr(family, "_residual_unfusable_reason", lambda *_: None)
     blocks, partial = _states()
     monkeypatch.setenv(KNOB, "0")
     assert not is_attention_residual_fusable(module, blocks, partial)
@@ -165,8 +165,7 @@ def test_a_fallback_logs_its_reason_once_and_a_cpu_call_never(module, monkeypatc
         for _ in range(2):
             assert not is_attention_residual_fusable(module, blocks, partial)
     assert [record.getMessage() for record in caplog.records if record.name == family.logger.name] == [
-        "Inkling 2's attention residuals run as matmuls where they have a forward or backward hook on the residual's "
-        "norm."
+        "Inkling 2's attention residuals run as matmuls where they have a forward or backward hook on the norm."
     ]
 
 
@@ -188,7 +187,7 @@ def eager_kernels(monkeypatch):
         calls.append((tuple(query.shape), eps))
         return _eager_residual(block_states, partial, query, eps)
 
-    monkeypatch.setattr(family, "_unfusable_reason", lambda *_: None)
+    monkeypatch.setattr(family, "_residual_unfusable_reason", lambda *_: None)
     monkeypatch.setattr(family, "attention_residual", run)
     return calls
 
@@ -233,7 +232,7 @@ def registered(monkeypatch):
 def test_the_family_patches_register_the_warm_up_once(registered):
     apply_inkling2_patches()
     apply_inkling2_patches()
-    assert kernel_warmups._warmups == [warm_attention_residuals]
+    assert kernel_warmups._warmups.count(warm_attention_residuals) == 1
 
 
 def _tiny(family_name: str) -> torch.nn.Module:

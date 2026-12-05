@@ -1,7 +1,8 @@
-"""Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router and Mini's message
-gates at the run dtype, the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps
-stop at the start of each packed document, and the block and message attention residuals on Triton kernels behind
-``HALO_ATTENTION_RESIDUAL_KERNELS``, or as plain matmuls."""
+"""Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router at the run dtype,
+the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at the start of each
+packed document, the block and message attention residuals on Triton kernels behind ``HALO_ATTENTION_RESIDUAL_KERNELS``
+or as plain matmuls, and Mini's message gates on Triton kernels behind ``HALO_MESSAGE_GATE_KERNELS`` or eagerly at the
+run dtype."""
 
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ from halo.kernels.attention_residual import (
     attention_residual,
     warm_attention_residual_kernels,
 )
+from halo.kernels.message_gate import MAX_RANK, message_gate, warm_message_gate_kernels
 from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -55,9 +57,10 @@ _ATTENTION_RESIDUALS = (
 # normalization on torch's fused kernel, and a subclass that changed the normalization would have to be refused here.
 _WEIGHTLESS_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
 _RESIDUAL_STATE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_GATE_INPUT_DTYPES = (torch.bfloat16, torch.float32)
 # The reason of a call off CUDA, empty, or with shapes or devices upstream's forward rejects: expected, so never logged.
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
-_warned_fallbacks: set[str] = set()
+_warned_fallbacks: set[tuple[str, str]] = set()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -77,21 +80,52 @@ def uses_attention_residual_kernels() -> bool:
     return env_flag("HALO_ATTENTION_RESIDUAL_KERNELS", True)
 
 
+def uses_message_gate_kernels() -> bool:
+    """Read per call, as :func:`uses_attention_residual_kernels`."""
+    return env_flag("HALO_MESSAGE_GATE_KERNELS", True)
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _norm_unfusable_reason(norm: nn.Module) -> str | None:
+    """Why a kernel cannot normalize in place of ``norm``, or ``None`` for the release's weightless norm holding nothing
+    and without hooks."""
+    if not isinstance(norm, _WEIGHTLESS_NORMS):
+        return f"the norm {type(norm).__name__} in place of the release's weightless one"
+    if any(True for _ in itertools.chain(norm.parameters(), norm.buffers())):
+        return "a weightless norm that holds a parameter or buffer"
+    if _has_hooks(norm):
+        return "a forward or backward hook on the norm"
+    return None
+
+
+def _is_fusable(reason: str | None, fallback: str) -> bool:
+    """``True`` where a call has no ``reason`` to stay off its kernels. Otherwise logs ``fallback``, a message with one
+    ``%s`` for the reason, once per reason on rank 0 (never for the expected fallback), and returns ``False``."""
+    if reason is None:
+        return True
+    if reason != _EXPECTED_FALLBACK and is_global_main_process():
+        warn_once(logger, _warned_fallbacks, (fallback, reason), fallback, reason)
+    return False
+
+
 def _query_count(query: torch.Tensor) -> int:
     """How many queries a residual's call attends with: a block residual holds one ``[hidden]`` query or a
     ``[queries, hidden]`` stack, the message residual a ``[queries, hidden]`` stack per looped layer."""
     return query.shape[-2] if query.dim() > 1 else 1
 
 
-def _unfusable_reason(module: nn.Module, block_states: torch.Tensor, partial: torch.Tensor) -> str | None:
-    """Why the kernels cannot run this call, or ``None``: the module's norm and query first, then the call's states."""
-    norm, query = module.norm, module.query
-    if not isinstance(norm, _WEIGHTLESS_NORMS):
-        return f"the norm {type(norm).__name__} in place of the release's weightless one"
-    if any(True for _ in itertools.chain(norm.parameters(), norm.buffers())):
-        return "a weightless norm that holds a parameter or buffer"
-    if norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks:
-        return "a forward or backward hook on the residual's norm"
+def _residual_unfusable_reason(module: nn.Module, block_states: torch.Tensor, partial: torch.Tensor) -> str | None:
+    """Why the residual kernels cannot run this call, or ``None``: the module's norm and query first, then the call's
+    states."""
+    query = module.query
+    reason = _norm_unfusable_reason(module.norm)
+    if reason is not None:
+        return reason
     # A DTensor is a subclass of Tensor, which this module does not import to test for.
     if type(query) is not nn.Parameter:
         return "a query that is not a plain tensor, as a sharded DTensor is"
@@ -124,18 +158,10 @@ def is_attention_residual_fusable(module: nn.Module, block_states: torch.Tensor,
     reason once on rank 0."""
     if not uses_attention_residual_kernels():
         return False
-    reason = _unfusable_reason(module, block_states, partial)
-    if reason is None:
-        return True
-    if reason != _EXPECTED_FALLBACK and is_global_main_process():
-        warn_once(
-            logger,
-            _warned_fallbacks,
-            reason,
-            "Inkling 2's attention residuals run as matmuls where they have %s.",
-            reason,
-        )
-    return False
+    return _is_fusable(
+        _residual_unfusable_reason(module, block_states, partial),
+        "Inkling 2's attention residuals run as matmuls where they have %s.",
+    )
 
 
 def _block_attention_residual_forward(self, block_states, partial_block_states):
@@ -165,15 +191,80 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype)).float()
 
 
+def _gate_unfusable_reason(module: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor) -> str | None:
+    """Why the message gate kernels cannot run this call, or ``None``: the module's norm and projections first, then
+    the call's inputs."""
+    reason = _norm_unfusable_reason(module.norm)
+    if reason is not None:
+        return reason
+    projections = (module.down_proj, module.forget_gate_proj, module.message_gate_proj)
+    # The kernels read the weights directly, past whatever a subclass, an adapter or a hook would add to the call.
+    if any(type(linear) is not nn.Linear or _has_hooks(linear) or linear.bias is not None for linear in projections):
+        return "a projection that is not a plain linear without bias or hooks, as an adapter makes it"
+    down, forget, gain = (linear.weight for linear in projections)
+    if any(type(weight) is not nn.Parameter for weight in (down, forget, gain)):
+        return "a projection weight that is not a plain tensor, as a sharded DTensor is"
+    if down.requires_grad or forget.requires_grad or gain.requires_grad:
+        return "a trained projection, whose gradient the kernels do not compute"
+    # A bf16 run casts the release's fp32 projections to bf16. fp32 ones run faster eagerly than on the kernels at
+    # 1,024 tokens on an RTX 5090, tf32x3 dots included.
+    if {down.dtype, forget.dtype, gain.dtype} != {torch.bfloat16}:
+        return f"projections in {down.dtype}, {forget.dtype} and {gain.dtype} (the kernels take bf16 ones)"
+    hidden, rank = forget.shape[0], down.shape[0]
+    if hidden % 16 or rank > MAX_RANK:
+        return f"a hidden size of {hidden} and a rank of {rank} (a multiple of 16, at most {MAX_RANK})"
+    if not hidden_states.is_cuda or hidden_states.numel() == 0:
+        return _EXPECTED_FALLBACK
+    if (
+        hidden_states.shape != message.shape
+        or hidden_states.shape[-1] != hidden
+        or tuple(down.shape) != (rank, 2 * hidden)
+        or tuple(gain.shape) != (hidden, rank)
+        or not hidden_states.device == message.device == down.device == forget.device == gain.device
+    ):
+        return _EXPECTED_FALLBACK  # upstream's forward raises
+    if type(hidden_states) is not torch.Tensor or type(message) is not torch.Tensor:
+        return "inputs that are not plain tensors, as DTensors are"
+    if hidden_states.dtype not in _GATE_INPUT_DTYPES or message.dtype not in _GATE_INPUT_DTYPES:
+        return f"inputs in {hidden_states.dtype} and {message.dtype} (bf16 or fp32)"
+    if torch.is_autocast_enabled(hidden_states.device.type):
+        return "an active autocast, under which the projections run in its dtype"
+    return None
+
+
+def is_message_gate_fusable(module: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor) -> bool:
+    """Whether a message gate runs this call on the kernels: the knob is on, the norm is the release's weightless one
+    (the Liger role's subclass included), holds nothing and has no hook, the three projections are plain frozen bf16
+    linears without bias or hook, and the inputs are plain bf16 or fp32 CUDA tensors outside autocast, with a hidden
+    size that is a multiple of 16 and a rank of at most ``MAX_RANK``. A call that the knob would take but that cannot
+    run logs its reason once on rank 0."""
+    if not uses_message_gate_kernels():
+        return False
+    return _is_fusable(
+        _gate_unfusable_reason(module, hidden_states, message),
+        "Inkling-2-Mini's message gates run eagerly where they have %s.",
+    )
+
+
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
-    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
-    inputs against the weights it pins to fp32, which the run dtype casts."""
+    """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``: on the message gate kernels where the call can run
+    on them (:func:`is_message_gate_fusable`), else eagerly. Upstream runs the two gate projections on fp32 inputs
+    against the weights it pins to fp32, which the run dtype casts."""
+    if is_message_gate_fusable(self, hidden_states, message):
+        return message_gate(
+            hidden_states,
+            message,
+            self.down_proj.weight,
+            self.forget_gate_proj.weight,
+            self.message_gate_proj.weight,
+            self.norm.eps,
+        )
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
-    forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
-    message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
-    return (1 - forget_gate) * hidden_states + message_gate * message
+    forget = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
+    gain = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
+    return (1 - forget) * hidden_states + gain * message
 
 
 def _message_attention_residual_forward(self, block_states, partial_block_states, loop_layer_idx):
@@ -418,6 +509,35 @@ def warm_attention_residuals(model: nn.Module) -> None:
             warm_attention_residual_kernels(device, *layout)
 
 
+def message_gate_layouts(model: nn.Module) -> set[tuple]:
+    """``(device, hidden dtype, message dtype, down dtype, gate dtype, hidden size, rank)`` of each message gate of
+    ``model`` that can run on the kernels: with its projections in bf16, or with bf16 among the run dtypes
+    (:func:`_run_dtypes`), which FSDP2 casts all three to. Both inputs are attention residual outputs, fp32."""
+    gates = [
+        module for module in model.modules() if isinstance(module, inkling2_loop_modeling.Inkling2LoopMessageGate)
+    ]
+    if not gates:
+        return set()
+    cast = torch.bfloat16 in _run_dtypes(model)
+    layouts = set()
+    for gate in gates:
+        projections = (gate.down_proj.weight, gate.forget_gate_proj.weight, gate.message_gate_proj.weight)
+        if cast or {weight.dtype for weight in projections} == {torch.bfloat16}:
+            down, forget, _ = projections
+            layouts.add((down.device, torch.float32, torch.float32, torch.bfloat16, torch.bfloat16, *forget.shape))
+    return layouts
+
+
+def warm_message_gates(model: nn.Module) -> None:
+    """Compile the kernels each CUDA message gate of ``model`` runs, as :func:`warm_attention_residuals` does for the
+    residuals. Rank-local, no collective; a no-op with the knob off."""
+    if not uses_message_gate_kernels() or not torch.cuda.is_available():
+        return
+    for device, *layout in sorted(message_gate_layouts(model), key=str):
+        if device.type == "cuda":
+            warm_message_gate_kernels(device, *layout)
+
+
 def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> None:
     """One modeling module's copies of the Inkling 2 classes, ``prefix`` naming them (``Inkling2``, ``Inkling2Loop``)."""
 
@@ -467,7 +587,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 
 def apply_inkling2_patches() -> None:
-    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the attention residual kernels' warm-up."""
+    """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of the attention residual and
+    message gate kernels."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
@@ -491,3 +612,4 @@ def apply_inkling2_patches() -> None:
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
     register_kernel_warmup(warm_attention_residuals)
+    register_kernel_warmup(warm_message_gates)
