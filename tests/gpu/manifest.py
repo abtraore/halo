@@ -586,6 +586,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_short_convolution_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),
+    "kernels/test_dynamic_short_convolution_kernels.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
+    ),
     "kernels/test_attention_sink_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "inkling2"), timeout=900
     ),

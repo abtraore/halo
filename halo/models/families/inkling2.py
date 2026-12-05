@@ -1,7 +1,7 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router at the run dtype,
 the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at each packed
 document's start, the attention output's sigmoid gate on the fused GLU kernels, and Triton kernels, each behind a
-``HALO_*_KERNELS`` knob, for the static short convolutions, the L2 clips of queries, keys and relative states and
+``HALO_*_KERNELS`` knob, for the short convolutions, the L2 clips of queries, keys and relative states and
 Mini's message gates, which otherwise run eagerly, and for the attention residuals, which otherwise run as matmuls."""
 
 from __future__ import annotations
@@ -27,7 +27,12 @@ from halo.kernels.attention_residual import (
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.l2_clip import l2_clip, warm_l2_clip_kernels
 from halo.kernels.message_gate import MAX_RANK, message_gate, warm_message_gate_kernels
-from halo.kernels.short_convolution import short_convolution, warm_short_convolution_kernels
+from halo.kernels.short_convolution import (
+    dynamic_short_convolution,
+    short_convolution,
+    warm_dynamic_short_convolution_kernels,
+    warm_short_convolution_kernels,
+)
 from halo.log import warn_once
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -65,6 +70,10 @@ _GATED_OUTPUT_PROJECTIONS = (
 _SIGMOID_GATE = GluCombine.sigmoid()
 _L2_CLIPS = (inkling2_modeling.Inkling2L2Clip, inkling2_loop_modeling.Inkling2LoopL2Clip)
 _SHORT_CONVOLUTIONS = (inkling2_modeling.Inkling2ShortConvolution, inkling2_loop_modeling.Inkling2LoopShortConvolution)
+_DYNAMIC_SHORT_CONVOLUTIONS = (
+    inkling2_modeling.Inkling2DynamicShortConvolution,
+    inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+)
 _SCALED_L2_CLIPS = (inkling2_modeling.Inkling2ScaledL2Clip, inkling2_loop_modeling.Inkling2LoopScaledL2Clip)
 _LOG_SCALED_L2_CLIPS = (
     inkling2_modeling.Inkling2LogScaledL2Clip,
@@ -565,22 +574,22 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
-def _convolution_unfusable_reason(
-    module: nn.Module, states: torch.Tensor, conv_mask: torch.Tensor | None, seq_idx: torch.Tensor | None
-) -> str | None:
-    """Why the short convolution kernels cannot run this call of ``module``, or ``None``: the weight first, then the
-    call's states, padding mask and positions."""
-    convolution = module.conv1d
-    weight = convolution.weight
+def _weight_unfusable_reason(weight: torch.Tensor) -> str | None:
+    """Why the kernels cannot read a convolution's ``weight``, or ``None`` for a frozen plain parameter in bf16, fp16 or
+    fp32."""
     # A DTensor is a subclass of Tensor, which this module does not import to test for.
     if type(weight) is not nn.Parameter:
         return "a weight that is not a plain tensor, as a sharded DTensor is"
     if weight.requires_grad:
         return "a trained weight, whose gradient the kernels do not compute"
-    if convolution.bias is not None:
-        return "a bias, which the release's convolutions do not hold"
     if weight.dtype not in _STATE_DTYPES:
         return f"a weight in {weight.dtype} (bf16, fp16 or fp32)"
+    return None
+
+
+def _states_unfusable_reason(weight: torch.Tensor, states: torch.Tensor, seq_idx: torch.Tensor | None) -> str | None:
+    """Why the kernels cannot convolve the call's ``states``, or ``None`` for plain bf16, fp16 or fp32 CUDA states of
+    ``[batch, tokens, channels]`` on the weight's device, without ``seq_idx``."""
     if seq_idx is not None:
         return "seq_idx, where the kernels read document starts from the position ids"
     if not states.is_cuda or states.numel() == 0 or states.dim() != 3 or weight.device != states.device:
@@ -589,14 +598,14 @@ def _convolution_unfusable_reason(
         return "states that are not plain tensors, as DTensors are"
     if states.dtype not in _STATE_DTYPES:
         return f"states in {states.dtype} (bf16, fp16 or fp32)"
-    if tuple(weight.shape) != (states.shape[-1], 1, module.conv_kernel_size):
-        return _EXPECTED_FALLBACK  # upstream's forward raises
-    if states.shape[-1] % 8 or not 2 <= module.conv_kernel_size <= 4:
-        return _EXPECTED_FALLBACK  # the causal_conv1d package upstream calls refuses the width or the tap count
-    if states.stride(-1) != 1 or (states.dtype == torch.float32 and conv_mask is None and not states.is_contiguous()):
-        # The package sums the backward of states stored channels first in another order. It reads unmasked fp32
-        # states as they are, and refuses some of their strides.
-        return _EXPECTED_FALLBACK
+    return None
+
+
+def _mask_and_positions_unfusable_reason(
+    module: nn.Module, states: torch.Tensor, conv_mask: torch.Tensor | None
+) -> str | None:
+    """Why the kernels cannot take the call's padding mask or the position ids the decoder layer set on ``module``, or
+    ``None``."""
     if conv_mask is not None and (
         conv_mask.dim() != 2
         or conv_mask.device != states.device
@@ -614,6 +623,28 @@ def _convolution_unfusable_reason(
     ):
         return "no position ids of one row or one per row on the states' device from the decoder layer"
     return None
+
+
+def _convolution_unfusable_reason(
+    module: nn.Module, states: torch.Tensor, conv_mask: torch.Tensor | None, seq_idx: torch.Tensor | None
+) -> str | None:
+    """Why the static short convolution kernels cannot run this call of ``module``, or ``None``: the weight first, then
+    the call's states, padding mask and positions."""
+    weight = module.conv1d.weight
+    if module.conv1d.bias is not None:
+        return "a bias, which the release's convolutions do not hold"
+    reason = _weight_unfusable_reason(weight) or _states_unfusable_reason(weight, states, seq_idx)
+    if reason is not None:
+        return reason
+    if tuple(weight.shape) != (states.shape[-1], 1, module.conv_kernel_size):
+        return _EXPECTED_FALLBACK  # upstream's forward raises
+    if states.shape[-1] % 8 or not 2 <= module.conv_kernel_size <= 4:
+        return _EXPECTED_FALLBACK  # the causal_conv1d package upstream calls refuses the width or the tap count
+    if states.stride(-1) != 1 or (states.dtype == torch.float32 and conv_mask is None and not states.is_contiguous()):
+        # The package sums the backward of states stored channels first in another order. It reads unmasked fp32
+        # states as they are, and refuses some of their strides.
+        return _EXPECTED_FALLBACK
+    return _mask_and_positions_unfusable_reason(module, states, conv_mask)
 
 
 def is_short_convolution_fusable(
@@ -635,6 +666,62 @@ def is_short_convolution_fusable(
         _convolution_unfusable_reason(module, states, conv_mask, seq_idx),
         "Inkling 2's static short convolutions run eagerly where they have %s.",
     )
+
+
+def _dynamic_convolution_unfusable_reason(
+    module: nn.Module, states: torch.Tensor, conv_mask: torch.Tensor | None, seq_idx: torch.Tensor | None
+) -> str | None:
+    """Why the dynamic short convolution kernels cannot run this call of ``module``, or ``None``: the static weight
+    first, then the call's states, padding mask and positions. The per-token weights come from the call's projection,
+    which :func:`_dynamic_weights_unfusable_reason` checks once it has run."""
+    weight = module.static_weight
+    reason = _weight_unfusable_reason(weight) or _states_unfusable_reason(weight, states, seq_idx)
+    if reason is not None:
+        return reason
+    kernel_size = module.conv_kernel_size
+    if (
+        kernel_size < 1
+        or tuple(weight.shape) != (kernel_size, states.shape[-1])
+        or states.shape[-1] % module.num_heads
+    ):
+        return _EXPECTED_FALLBACK  # upstream's forward raises
+    if kernel_size > 4:
+        return f"{kernel_size} taps, where the kernels sum at most 4 in torch's order"
+    return _mask_and_positions_unfusable_reason(module, states, conv_mask)
+
+
+def _dynamic_weights_unfusable_reason(
+    module: nn.Module, states: torch.Tensor, dynamic_weights: torch.Tensor
+) -> str | None:
+    """Why the kernels cannot take the per-token weights ``module``'s projection returned for this call, or ``None`` for
+    plain bf16, fp16 or fp32 tensors of ``[batch, tokens, heads * taps]``."""
+    if dynamic_weights.shape != (*states.shape[:2], module.num_heads * module.conv_kernel_size):
+        return _EXPECTED_FALLBACK  # upstream's forward reshapes them or raises
+    if dynamic_weights.device != states.device:
+        return _EXPECTED_FALLBACK  # upstream's forward raises
+    if type(dynamic_weights) is not torch.Tensor or dynamic_weights.dtype not in _STATE_DTYPES:
+        return "per-token weights that are not plain bf16, fp16 or fp32 tensors"
+    return None
+
+
+_DYNAMIC_FALLBACK = "Inkling 2's dynamic short convolutions run eagerly where they have %s."
+
+
+def is_dynamic_short_convolution_fusable(
+    module: nn.Module, states: torch.Tensor, conv_mask: torch.Tensor | None = None, seq_idx: torch.Tensor | None = None
+) -> bool:
+    """Whether a dynamic short convolution can run this call on the kernels, as :func:`is_short_convolution_fusable`
+    decides for a static one: the knob is on, the static weight is a frozen plain parameter of ``[taps, channels]`` with
+    at most 4 taps, the heads split the channels, and the states, padding mask, ``seq_idx`` and position ids pass the
+    static convolution's checks, without its package's limits on the width and the layout. The per-token weights the
+    call's projection returns must be plain bf16, fp16 or fp32 tensors too. A call that cannot run logs its reason once
+    on rank 0.
+
+    On every row the kernels sum each token's taps in the order of upstream's torch operations and stop a tap at a
+    position below its lag, as the eager path, which zeroes those taps' weights on a packed row, does."""
+    if not uses_short_convolution_kernels():
+        return False
+    return _is_fusable(_dynamic_convolution_unfusable_reason(module, states, conv_mask, seq_idx), _DYNAMIC_FALLBACK)
 
 
 def _short_convolution_forward(upstream):
@@ -676,12 +763,25 @@ def _short_convolution_forward(upstream):
 
 
 def _dynamic_short_convolution_forward(upstream):
-    """On a packed row, the upstream convolution with each tap's weight zeroed where it reaches into the previous
-    document; a row holding one document runs the upstream forward."""
+    """On the short convolution kernels where the call can run on them (:func:`is_dynamic_short_convolution_fusable`),
+    each document of a packed row convolved alone. Otherwise, on a packed row, the upstream convolution with each tap
+    reading +0 where it would reach into the previous document, as upstream's padding before a row, and on a row
+    holding one document the upstream forward."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        seq_idx = kwargs.get("seq_idx")
+        if cache is None and is_dynamic_short_convolution_fusable(self, hidden_states, conv_mask, seq_idx):
+            # The weights' check reads the projection's output, so a call it refuses projects again on the eager path,
+            # and a dropout on the projection draws its mask twice there.
+            dynamic_weights = self.weight_proj(dynamic_input)
+            reason = _dynamic_weights_unfusable_reason(self, hidden_states, dynamic_weights)
+            if _is_fusable(reason, _DYNAMIC_FALLBACK):
+                positions = self.document_positions
+                return dynamic_short_convolution(
+                    hidden_states, dynamic_weights, self.static_weight, positions, conv_mask
+                )
         if not taps:
             return upstream(
                 self,
@@ -698,16 +798,19 @@ def _dynamic_short_convolution_forward(upstream):
         dynamic_weights = self.weight_proj(dynamic_input).float()
         dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
         weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
-        # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
-        positions = self.document_positions[0]
-        reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
-        weights = weights * reach[None, :, None, None, :]
 
         residual = hidden_states.float()
         context = inkling2_modeling.apply_mask_to_padding_states(residual, conv_mask).transpose(1, 2)
         context = F.pad(context, (kernel_size - 1, 0))
         windows = context.unfold(-1, kernel_size, 1).flip(-1).transpose(1, 2)
         windows = windows.reshape(batch_size, seq_len, self.num_heads, -1, kernel_size)
+        # The tap at lag l reads the token l back, which is in this token's document only while l <= its position. A
+        # token's own tap reads the token itself, so it stays at any position, as on the static convolutions' path.
+        # A tap that would reach into the previous document reads +0, so no state, inf or NaN included, and no
+        # gradient crosses a document start, and each zero product takes the sign upstream's padding gives it.
+        positions = self.document_positions[0].clamp(min=0)
+        reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
+        windows = torch.where(reach[None, :, None, None, :], windows, 0.0)
         out = (windows * weights).sum(-1).reshape(batch_size, seq_len, hidden_size)
         return ((out + residual) / math.sqrt(2 * kernel_size + 1)).to(input_dtype)
 
@@ -837,14 +940,34 @@ def short_convolution_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
+def dynamic_short_convolution_layouts(model: nn.Module) -> set[tuple]:
+    """``(device, states dtype, per-token weights dtype, static weight dtype, kernel size)`` of each dynamic short
+    convolution of ``model``. The states come in each run dtype (:func:`_run_dtypes`), and the per-token weights in the
+    states' dtype: the projection reads the input the key or value projection reads, its weight cast alike. The static
+    weight comes in its own dtype or a run dtype, as FSDP2 casts it."""
+    convolutions = [module for module in model.modules() if isinstance(module, _DYNAMIC_SHORT_CONVOLUTIONS)]
+    if not convolutions:
+        return set()
+    run_dtypes = _run_dtypes(model)
+    layouts = set()
+    for module in convolutions:
+        static = module.static_weight
+        for states_dtype, static_dtype in itertools.product(run_dtypes, run_dtypes | {static.dtype}):
+            layouts.add((static.device, states_dtype, states_dtype, static_dtype, module.conv_kernel_size))
+    return layouts
+
+
 def warm_short_convolutions(model: nn.Module) -> None:
-    """Compile the kernels each CUDA static short convolution of ``model`` runs, as :func:`warm_attention_residuals`
-    does for the residuals. Rank-local, no collective; a no-op with the knob off."""
+    """Compile the kernels each CUDA short convolution of ``model``, static and dynamic, runs, as
+    :func:`warm_attention_residuals` does for the residuals. Rank-local, no collective; a no-op with the knob off."""
     if not uses_short_convolution_kernels() or not torch.cuda.is_available():
         return
     for device, *layout in sorted(short_convolution_layouts(model), key=str):
         if device.type == "cuda":
             warm_short_convolution_kernels(device, *layout)
+    for device, *layout in sorted(dynamic_short_convolution_layouts(model), key=str):
+        if device.type == "cuda" and layout[-1] <= 4:
+            warm_dynamic_short_convolution_kernels(device, *layout)
 
 
 def message_gate_layouts(model: nn.Module) -> set[tuple]:
@@ -943,7 +1066,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once, and the warm-ups of the attention output gates',
-    the L2 clips', the attention residuals', the message gates' and the static short convolutions' kernels."""
+    the L2 clips', the attention residuals', the message gates' and the short convolutions' kernels."""
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
