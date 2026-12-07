@@ -84,8 +84,7 @@ _KEY_VALUE_PROJECTIONS = (
     inkling2_modeling.Inkling2KeyValueProjection,
     inkling2_loop_modeling.Inkling2LoopKeyValueProjection,
 )
-# The release's weightless norms. A subclass that holds nothing counts as one: the Liger role's runs the same
-# normalization on torch's fused kernel, and a subclass that changed the normalization would have to be refused here.
+# The release's weightless norms.
 _WEIGHTLESS_NORMS = (inkling2_modeling.Inkling2UnweightedRMSNorm, inkling2_loop_modeling.Inkling2LoopUnweightedRMSNorm)
 # The dtypes the residual and L2 clip kernels take their states in.
 _STATE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -193,11 +192,10 @@ def _residual_unfusable_reason(module: nn.Module, block_states: torch.Tensor, pa
 
 def is_attention_residual_fusable(module: nn.Module, block_states: torch.Tensor, partial: torch.Tensor) -> bool:
     """Whether an attention residual runs this call on the kernels: the knob is on, the norm is the release's weightless
-    one (the Liger role's subclass included), holds nothing and has no hook, the query is a plain parameter, and the
-    states are plain bf16, fp16 or fp32 CUDA tensors outside autocast, at most ``MAX_STATES`` of them (the partial one
-    included) for at most ``MAX_QUERIES`` queries.
-    Frozen and trained queries both run on the kernels. A call that the knob would take but that cannot run logs its
-    reason once on rank 0."""
+    one, holds nothing and has no hook, the query is a plain parameter, and the states are plain bf16, fp16 or fp32 CUDA
+    tensors outside autocast, at most ``MAX_STATES`` of them (the partial one included) for at most ``MAX_QUERIES``
+    queries. Frozen and trained queries both run on the kernels. A call that the knob would take but that cannot run
+    logs its reason once on rank 0."""
     if not uses_attention_residual_kernels():
         return False
     return _is_fusable(
@@ -405,11 +403,10 @@ def _gate_unfusable_reason(module: nn.Module, hidden_states: torch.Tensor, messa
 
 
 def is_message_gate_fusable(module: nn.Module, hidden_states: torch.Tensor, message: torch.Tensor) -> bool:
-    """Whether a message gate runs this call on the kernels: the knob is on, the norm is the release's weightless one
-    (the Liger role's subclass included), holds nothing and has no hook, the three projections are plain frozen bf16
-    linears without bias or hook, and the inputs are plain bf16 or fp32 CUDA tensors outside autocast, with a hidden
-    size that is a multiple of 16 and a rank of at most ``MAX_RANK``. A call that the knob would take but that cannot
-    run logs its reason once on rank 0."""
+    """Whether a message gate runs this call on the kernels: the knob is on, the norm is the release's weightless one,
+    holds nothing and has no hook, the three projections are plain frozen bf16 linears without bias or hook, and the
+    inputs are plain bf16 or fp32 CUDA tensors outside autocast, with a hidden size that is a multiple of 16 and a rank
+    of at most ``MAX_RANK``. A call that the knob would take but that cannot run logs its reason once on rank 0."""
     if not uses_message_gate_kernels():
         return False
     return _is_fusable(

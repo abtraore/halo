@@ -24,7 +24,7 @@ from halo.model_loading.liger.fused_modules import _bridge_gated_norm
 from halo.models.head_transform import resolve_head_transform_spec
 from halo.models.moe.family_specs import moe_model_types
 from halo.models.moe.router_logits import honors_router_logits_flag
-from tests.common.liger_appliers import build_norm, liger_applier
+from tests.common.liger_appliers import liger_applier
 from tests.common.repo import probe_findings
 
 NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.modeling_module]
@@ -107,16 +107,8 @@ def _attributes_between_head_and_loss(forward: ast.FunctionDef, name: str) -> se
     return set().union(*(_self_attributes(stmt) for stmt in body[head + 1 : loss])) - {"config", "vocab_size"}
 
 
-def _is_weightless(norm: torch.nn.Module) -> bool:
-    """No parameter and no buffer, so the native forward, which then passes no weight, drops nothing."""
-    return not list(norm.parameters()) and not list(norm.buffers())
-
-
 def _liger_rms_norm_reference(x, weight, eps, offset, casting_mode):
-    """With no weight, the weightless norm torch's fused kernel computes in either mode."""
     normed = x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + eps)
-    if weight is None:
-        return normed.type_as(x)
     if casting_mode == "gemma":
         return (normed * (offset + weight.float())).type_as(x)
     return (offset + weight) * normed.to(x.dtype)
@@ -163,8 +155,7 @@ def test_a_listed_wrapper_can_only_wrap_the_family_it_is_listed_under(subtests):
     "spec", [s for s in NATIVE_SPECS if not s.delegates_to_upstream], ids=lambda s: s.model_types[0]
 )
 def test_no_liger_expressible_norm_is_left_undeclared(spec):
-    """A class that is the llama- or Gemma-style body, or a weightless norm under the native kernel, but is missing
-    from the spec trains unfused with no warning."""
+    """A class that is the llama- or Gemma-style body but is missing from the spec trains unfused with no warning."""
     module = importlib.import_module(spec.modeling_module)
     torch.manual_seed(0)
     x = torch.randn(3, 5, 16, dtype=torch.bfloat16)
@@ -173,18 +164,11 @@ def test_no_liger_expressible_norm_is_left_undeclared(spec):
         if not (isinstance(cls, type) and cls.__module__ == module.__name__ and name.endswith("RMSNorm")):
             continue
         try:
-            norm = build_norm(cls, 16, 1e-5).to(torch.bfloat16)
+            norm = cls(16, 1e-5).to(torch.bfloat16)
         except (TypeError, ValueError):
             continue
-        if "gate" in inspect.signature(norm.forward).parameters:
-            continue
         weight = getattr(norm, "weight", None)
-        if weight is None:
-            # Only torch's fused kernel normalizes without a weight, and a scale of another name would be dropped.
-            weightless = spec.rms_norm_kernel == "native" and _is_weightless(norm)
-            reference = _liger_rms_norm_reference(x, None, 1e-5, 0.0, "gemma")
-            if weightless and torch.allclose(norm(x), reference, atol=1e-2):
-                expressible.add(name)
+        if weight is None or "gate" in inspect.signature(norm.forward).parameters:
             continue
         weight.data.normal_()
         for offset in (0.0, 1.0):
@@ -195,7 +179,7 @@ def test_no_liger_expressible_norm_is_left_undeclared(spec):
                     expressible.add(name)
     undeclared = expressible - set(spec.rms_norm) - UNDECLARABLE_NORMS.get(spec.model_types[0], set())
     assert not undeclared, (
-        f"{spec.model_types[0]}: {sorted(undeclared)} compute a norm the spec's kernel expresses but are not "
+        f"{spec.model_types[0]}: {sorted(undeclared)} compute a norm LigerRMSNorm expresses but are not "
         f"declared — they train unfused. Declare them, or record why not in UNDECLARABLE_NORMS."
     )
 
@@ -222,15 +206,9 @@ def test_declared_norms_are_what_the_chosen_liger_variant_computes(spec, dtype):
     x = torch.randn(3, 5, 16, dtype=dtype)
     tolerance = 1e-6 if dtype == torch.float32 else 1e-2
     for name in spec.rms_norm:
-        norm = build_norm(getattr(module, name), 16, 1e-5).to(dtype)
-        weight = getattr(norm, "weight", None)
-        assert weight is not None or (spec.rms_norm_kernel == "native" and _is_weightless(norm)), (
-            f"{name} carries no weight: only the native kernel serves a weightless norm, and only one that holds no "
-            "parameter or buffer"
-        )
-        if weight is not None:
-            weight.data.normal_()
-        reference = _liger_rms_norm_reference(x, weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
+        norm = getattr(module, name)(16, 1e-5).to(dtype)
+        norm.weight.data.normal_()
+        reference = _liger_rms_norm_reference(x, norm.weight, 1e-5, spec.rms_norm_offset, spec.rms_norm_casting_mode)
         assert torch.allclose(norm(x), reference, atol=tolerance), (
             f"{name} is not what LigerRMSNorm(offset={spec.rms_norm_offset}, "
             f"casting_mode={spec.rms_norm_casting_mode!r}) computes in {dtype} — the swap would "

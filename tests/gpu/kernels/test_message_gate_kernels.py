@@ -22,7 +22,6 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed
 from halo.kernels import message_gate as kernels
 from halo.kernels.message_gate import MAX_RANK, message_gate
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.liger.fused_modules import _native_rms_norm_class
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_message_gates
 from tests.common.harness import gpu_test_main, record_check
@@ -211,15 +210,6 @@ def test_zero_gate_projections_pass_the_hidden_states_through(dtypes, kernels=_r
     assert torch.equal(fused["out"], hidden_states.float()), f"{dtypes}: out"
     assert torch.equal(fused["dhidden"], dhidden), f"{dtypes}: dhidden"
     assert not fused["dmessage"].any(), f"{dtypes}: dmessage"
-
-
-def test_the_liger_roles_norm_runs_on_the_kernels():
-    """The loader swaps the Liger role's subclass in for the weightless norm class before it builds the model; the
-    subclass normalizes on torch's fused kernel, which the kernels' own normalization stands in for."""
-    module = _gate(256, 16, torch.bfloat16, torch.bfloat16)
-    module.norm.__class__ = _native_rms_norm_class(type(module.norm), casting_mode="gemma")
-    hidden_base, message_base = _inputs(256, (2, 19), torch.float32, 1)
-    _assert_no_worse_than_eager(module, hidden_base, message_base, "liger norm")
 
 
 def test_calls_the_kernels_cannot_serve_stay_eager():
@@ -567,7 +557,6 @@ def run(ctx) -> dict:
             f"entry_point_zero_gates{dtypes}",
             lambda: test_zero_gate_projections_pass_the_hidden_states_through(dtypes, _entry_point),
         )
-    record_check(checks, "liger_norm", test_the_liger_roles_norm_runs_on_the_kernels)
     record_check(checks, "unserved_calls", test_calls_the_kernels_cannot_serve_stay_eager)
     record_check(checks, "refused_calls", test_the_entry_point_refuses_what_it_cannot_compute)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)

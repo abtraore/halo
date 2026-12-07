@@ -320,7 +320,7 @@ Upstream Liger's `MODEL_TYPE_TO_APPLY_LIGER_FN` doesn't cover every supported mo
 
     List a multimodal wrapper's `model_type` only when its text tower can be nothing but this family. Otherwise the dispatch resolves it through `text_config`, and the fused loss is forced off there because the wrapper's own head runs.
 
-2. **Declare a role only where the kernel is exact.** A clamped GLU, a trained output scale, a gated norm, a partial or interleaved rotary and a head that truncates the vocabulary would each compute a different function silently, and so would a weightless norm under any kernel but `rms_norm_kernel="native"`.
+2. **Declare a role only where the kernel is exact.** A clamped GLU, a trained output scale, a weightless or gated norm, a partial or interleaved rotary and a head that truncates the vocabulary would each compute a different function silently.
 
     Leave it off and say why in the spec comment.
 

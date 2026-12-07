@@ -20,7 +20,7 @@ from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.liger_appliers import build_norm, liger_applier
+from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
@@ -80,15 +80,11 @@ def _flags(applier, **requested) -> dict:
     return {name: requested.get(name, False) for name in parameters}
 
 
-def _fwd_bwd(module, x: torch.Tensor, dy: torch.Tensor | None = None):
-    """The output and gradients under the loss ``sum(out²)``, or under the upstream gradient ``dy``."""
+def _fwd_bwd(module, x: torch.Tensor):
     module.zero_grad(set_to_none=True)
     x = x.clone().requires_grad_(True)
     out = module(x)
-    if dy is None:
-        out.float().pow(2).sum().backward()
-    else:
-        out.backward(dy)
+    out.float().pow(2).sum().backward()
     return out.detach(), x.grad, [p.grad for p in module.parameters()]
 
 
@@ -121,21 +117,15 @@ def _check_norms(spec, originals, device) -> None:
         assert patched is not original, f"{name} was not swapped"
         for dtype, tol in ((torch.float32, TOL_FP32), (torch.bfloat16, TOL_BF16)):
             torch.manual_seed(SEED)
-            reference_norm = build_norm(original, HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
-            patched_norm = build_norm(patched, HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
-            # A weightless norm's output has a mean square of almost exactly 1 at any input, so sum(out²) leaves its
-            # input almost no gradient to compare: a fixed upstream gradient drives that backward instead.
-            weightless = not hasattr(reference_norm, "weight")
-            if not weightless:
-                reference_norm.weight.data.normal_()
-                patched_norm.weight.data.copy_(reference_norm.weight.data)
+            reference_norm = original(HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
+            reference_norm.weight.data.normal_()
+            patched_norm = patched(HIDDEN, NORM_EPS).to(device=device, dtype=dtype)
+            patched_norm.weight.data.copy_(reference_norm.weight.data)
             x = torch.randn(BATCH, SEQ, HIDDEN, device=device, dtype=dtype)
-            dy = torch.randn_like(x) if weightless else None
-            _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x, dy), _fwd_bwd(patched_norm, x, dy), tol)
+            _compare(f"{name}[{dtype}]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
             # Strided, as Laguna's hub modeling code normalizes q/k per head after the head transpose.
             x = torch.randn(BATCH, SEQ, 2, HIDDEN, device=device, dtype=dtype).transpose(1, 2)
-            dy = torch.randn_like(x) if weightless else None
-            _compare(f"{name}[{dtype}, strided]", _fwd_bwd(reference_norm, x, dy), _fwd_bwd(patched_norm, x, dy), tol)
+            _compare(f"{name}[{dtype}, strided]", _fwd_bwd(reference_norm, x), _fwd_bwd(patched_norm, x), tol)
 
 
 def _gated_norm_outputs(norm, x, gate, dy, dtype):

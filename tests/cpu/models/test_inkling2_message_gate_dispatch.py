@@ -12,7 +12,6 @@ import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.kernels.message_gate import MAX_RANK
-from halo.model_loading.liger.fused_modules import _native_rms_norm_class
 from halo.models import kernel_warmups
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import (
@@ -99,11 +98,6 @@ def _holding_a_weight(module):
     module.norm.weight = torch.nn.Parameter(torch.ones(HIDDEN))
 
 
-def _native(module):
-    """The Liger role's subclass, as the loader swaps it in before the model is built."""
-    module.norm.__class__ = _native_rms_norm_class(type(module.norm), casting_mode="gemma")
-
-
 def _projection_hooked(module):
     module.down_proj.register_forward_hook(lambda *_: None)
 
@@ -185,8 +179,7 @@ def _off_sixteen(module):
         (_fp32, "projections in torch.float32, torch.float32 and torch.float32"),
         (_wide, f"a rank of {MAX_RANK + 1}"),
         (_off_sixteen, f"a hidden size of {HIDDEN - 8}"),
-        # Past every check of the module, to the call's own: the Liger role's norm is the release's.
-        (_native, "off CUDA"),
+        # Past every check of the module, to the call's own.
         (lambda module: None, "off CUDA"),
     ],
     ids=[
@@ -205,7 +198,6 @@ def _off_sixteen(module):
         "fp32",
         "rank",
         "hidden-size",
-        "liger-native-norm",
         "cpu",
     ],
 )

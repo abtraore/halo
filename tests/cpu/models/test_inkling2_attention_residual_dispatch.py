@@ -12,7 +12,6 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.model_loading.liger.fused_modules import _native_rms_norm_class
 from halo.models import kernel_warmups
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import (
@@ -103,11 +102,6 @@ def _holding_a_weight(module):
     module.norm.weight = torch.nn.Parameter(torch.ones(HIDDEN))
 
 
-def _native(module):
-    """The Liger role's subclass, as the loader swaps it in before the model is built."""
-    module.norm.__class__ = _native_rms_norm_class(type(module.norm), casting_mode="gemma")
-
-
 def _sharded(module):
     class _Sharded(torch.nn.Parameter):
         """Stands in for a DTensor parameter, which this host cannot build without a process group."""
@@ -125,8 +119,7 @@ def _sharded(module):
         (_weighted, "the norm Inkling2RMSNorm in place of the release's weightless one"),
         (_holding_a_weight, "a weightless norm that holds a parameter or buffer"),
         (_sharded, "a query that is not a plain tensor"),
-        # Past every check of the module, to the call's own: the Liger role's norm is the release's.
-        (_native, "off CUDA"),
+        # Past every check of the module, to the call's own.
         (lambda module: None, "off CUDA"),
     ],
     ids=[
@@ -137,7 +130,6 @@ def _sharded(module):
         "weighted-norm",
         "norm-weight",
         "dtensor",
-        "liger-native-norm",
         "cpu",
     ],
 )

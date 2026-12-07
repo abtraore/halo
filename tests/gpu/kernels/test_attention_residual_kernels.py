@@ -23,7 +23,6 @@ from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_per_layer, mixed
 from halo.kernels import attention_residual as kernels
 from halo.kernels.attention_residual import attention_residual
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.liger.fused_modules import _native_rms_norm_class
 from halo.models.families import inkling2 as family
 from halo.models.families.inkling2 import apply_inkling2_patches, warm_attention_residuals
 from tests.common.harness import gpu_test_main, record_check
@@ -193,19 +192,6 @@ def test_every_residual_runs_the_kernels_with_frozen_or_trained_queries():
         if extra and trained:
             moved = (runs["1"][-1].flatten(1).abs().sum(-1) > 0).tolist()
             assert moved == [layer == extra[0] for layer in range(len(moved))], f"{label}: loop layers moved {moved}"
-
-
-def test_the_liger_roles_norm_runs_on_the_kernels():
-    """The loader swaps the Liger role's subclass in for the weightless norm class before it builds the model; the
-    subclass normalizes on torch's fused kernel, which the kernels' own normalization stands in for."""
-    module = _residual(256, 3)
-    module.norm.__class__ = _native_rms_norm_class(type(module.norm), casting_mode="gemma")
-    blocks, partial = _inputs(5, 256, (2, 19), (torch.bfloat16, torch.float32))
-    reference = _reference(module, blocks, partial)
-    matmuls = _errors(_vjp(module, blocks, partial, "0"), reference)
-    fused = _vjp(module, blocks, partial, "1")
-    for name, error in _errors(fused, reference).items():
-        assert error <= _bound(fused, matmuls, name), f"{name}: {error:.2e}"
 
 
 def test_calls_the_kernels_cannot_serve_run_the_matmuls():
@@ -449,7 +435,6 @@ def run(ctx) -> dict:
             checks, f"matches_fp64{dtypes}", lambda: test_kernels_match_fp64_no_worse_than_the_matmuls(dtypes)
         )
     record_check(checks, "every_residual", test_every_residual_runs_the_kernels_with_frozen_or_trained_queries)
-    record_check(checks, "liger_norm", test_the_liger_roles_norm_runs_on_the_kernels)
     record_check(checks, "unserved_calls", test_calls_the_kernels_cannot_serve_run_the_matmuls)
     record_check(checks, "negative_controls", test_negative_controls_fail_the_comparison)
     record_check(checks, "repeatable", test_runs_repeat_bitwise)
