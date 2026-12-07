@@ -971,6 +971,8 @@ def test_the_real_text_encoder_never_imports_awkward():
     """gigatoken's batch encode returns an awkward array, whose import costs a bake more CPU than batching saves: the
     probes and the encode return numpy arrays, so a fresh process never loads awkward."""
     pytest.importorskip("gigatoken")
+    # Skip in this process when the tokenizer is not cached: in the probe, a skip only ends the process with status 1.
+    load_cached_tokenizer(INKLING_SMALL)
     probe = (
         "import sys\n"
         "from halo.model_loading import tokenizer_backend as tb\n"
