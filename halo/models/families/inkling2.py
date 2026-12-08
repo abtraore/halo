@@ -1,8 +1,8 @@
 """Inkling 2's patched forwards, on its classes and on Inkling-2-Mini's copies of them: the router at the run dtype,
-the compact relative logits ``inkling2_relative_flex`` reads, short convolutions whose taps stop at each packed
-document's start, the attention output's sigmoid gate on the fused GLU kernels, and Triton kernels, each behind a
-``HALO_*_KERNELS`` knob, for the short convolutions, the L2 clips of queries, keys and relative states and
-Mini's message gates, which otherwise run eagerly, and for the attention residuals, which otherwise run as matmuls."""
+the weightless norm on torch's fused kernel, the compact relative logits ``inkling2_relative_flex`` reads, short
+convolutions whose taps stop at each packed document's start, the attention output's sigmoid gate on the fused GLU
+kernels, and Triton kernels, each behind a ``HALO_*_KERNELS`` knob, for the short convolutions, the L2 clips and Mini's
+message gates, which otherwise run eagerly, and for the attention residuals, which otherwise run as matmuls."""
 
 from __future__ import annotations
 
@@ -104,6 +104,12 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     weights = scores.gather(1, indices)
     weights = weights / (weights.sum(dim=-1, keepdim=True) + _TOPK_WEIGHT_NORM_EPS)
     return logits, weights * self.routed_scaling_factor, indices
+
+
+def _weightless_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The release's weightless RMSNorm on torch's fused ``rms_norm``, which rounds differently from the release's
+    eager fp32 chain."""
+    return F.rms_norm(hidden_states, (hidden_states.shape[-1],), eps=self.eps)
 
 
 def uses_attention_residual_kernels() -> bool:
@@ -1015,6 +1021,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
+    verify_upstream_parameters(cls("UnweightedRMSNorm").forward, ("self", "hidden_states"), "_weightless_norm_forward")
     verify_upstream_parameters(
         upstream["relative_distance"], ("inputs_embeds", "cache", "is_sliding"), "_relative_distance_forward"
     )
@@ -1043,6 +1050,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
             upstream[name], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
         )
     patch_layer_forward(router, _router_forward)
+    patch_layer_forward(cls("UnweightedRMSNorm"), _weightless_norm_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
     patch_layer_forward(cls("GatedOutputProjection"), _gated_output_projection_forward)
