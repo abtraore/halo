@@ -28,13 +28,37 @@ track: "opt-inkling"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused Triton kernels for Inkling 2's gates, residuals, clips, sinks, short convolutions and expert GEMMs train Inkling-2-Mini 2.46x faster on one RTX 6000 PRO"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Inkling-2-Mini's LoRA step ran most of Inkling 2's own layer operations as chains of small torch operations, each a
+  pass over the activations forward and again backward: the softcapped SwiGLU of the experts, the weightless RMSNorms,
+  the block and message attention residuals, the message gates, the attention output gate, the L2 clips, the attention
+  sinks, and the depthwise short convolutions over the keys, the values and each sublayer's output. On one RTX 5090 at
+  Mini's shapes, the 176 static short convolution calls of a step at 8,192 tokens took 152 ms eagerly and 21 ms on the
+  kernels. This entry runs these operations on fused kernels. halo/kernels/ gains Triton kernels for the attention
+  residuals (attention_residual.py), the attention sinks (attention_sinks.py), the L2 clips (l2_clip.py), the message
+  gates (message_gate.py) and the static and dynamic short convolutions (short_convolution.py). fused_glu.py gains the
+  softcapped SwiGLU and a sigmoid combine that the attention output gate uses, and Inkling 2's patches run the
+  weightless RMSNorm on torch's fused rms_norm. halo/models/families/inkling2.py sends each call to its kernel behind
+  one switch per kernel family, on by default, and keeps the release's eager path, with its reason logged once, for
+  every call a kernel does not cover. The attention (halo/models/attention/inkling2_relative_flex.py) tunes
+  FlexAttention's tiles for SM120, joins the rows' gradients in one copy and stores the compact relative logits heads
+  first. On a GPU whose compute capability is neither 9.x nor 10.x, such as the RTX 6000 PRO (12.0), torch's bf16
+  grouped GEMM copies the offsets to the host and launches one matmul per expert, and Mini's LoRA step makes 288 such
+  calls. halo/kernels/grouped_mm.py now runs them on two Triton kernels, one launch per call with no host sync, and
+  keeps torch's kernel on 9.x and 10.x and for any product torch refuses. The GPU tests hold the short convolutions
+  and the attention sinks to the release's bits, and the L2 clips wherever no row clips, the message gates, the
+  attention residuals and the grouped GEMMs to an fp64 reference, and the GLU combines to the eager result within
+  rounding. The load-time warm-up compiles every kernel, so no training step compiles one. The residual kernels also
+  lower the peak memory at 8,192 tokens from 84.2 to 76.8 GiB. The entry keeps its raw-text bake work as a second
+  optimization (halo/data/pipeline/): gigatoken's encode under the default tokenizer_backend: hf wherever it gives the
+  tokenizer's own ids, map workers balanced by text, a pack that bins rows from their lengths alone, and a lighter map
+  around them, 8.66x on the Small data-processing row, whose tokenizer Mini shares.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +78,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-small-data-processing-cpu16"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 8192x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
   hardware: "RTX 6000 PRO"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 1.1     # how long the command takes on that hardware
+  minutes: 4.0     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,24 +92,66 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: rows per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: rows/s
-  repeats: 5
-  baseline: 3867.3
-  value: 6617.3
-  conditions: 'reference row inkling2-small-data-processing-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
-    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 5 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 1.7111 (+71.11%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 41.1/30.4, 31.3. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 10.8/10.7. The head''s warm-up launch in the clock over its measured median: whole sample 1.06. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.72 by process tree, -/- by cgroup.'
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1411.1
+  value: 3470.3
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 2.4594 (+145.94%):
+    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 16k, batch 1 does not fit on the base and head; seq 16k, largest batch that fits (1) does not fit on the base and
+    head; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base
+    and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak
+    allocated GiB, base/head: seq 1k, batch 1 53.6/52.7; seq 1k, largest batch that fits (8) 84.2/76.8; seq 2k, batch 1 58.0/56.1;
+    seq 2k, largest batch that fits (5) 92.9/83.7; seq 4k, batch 1 66.7/63.0; seq 4k, largest batch that fits (2) 84.2/76.8;
+    seq 8k, batch 1 84.2/76.8; seq 8k, largest batch that fits (1) 84.2/76.8; seq 16k, batch 1 -/-; seq 16k, largest batch
+    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end
+    of step 1, base/head: seq 1k, batch 1 46.6/43.8; seq 1k, largest batch that fits (8) 50.8/45.7; seq 2k, batch 1 47.4/43.9;
+    seq 2k, largest batch that fits (5) 52.6/47.3; seq 4k, batch 1 48.3/45.0; seq 4k, largest batch that fits (2) 51.3/45.5;
+    seq 8k, batch 1 50.4/45.7; seq 8k, largest batch that fits (1) 50.4/45.7; seq 16k, batch 1 -/-; seq 16k, largest batch
+    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start
+    of the measured window, base/head: seq 1k, batch 1 52.1/46.6; seq 1k, largest batch that fits (8) 71.9/53.6; seq 2k, batch
+    1 53.6/46.7; seq 2k, largest batch that fits (5) 79.0/57.3; seq 4k, batch 1 58.7/49.2; seq 4k, largest batch that fits
+    (2) 71.4/53.5; seq 8k, batch 1 70.7/53.7; seq 8k, largest batch that fits (1) 70.7/53.7; seq 16k, batch 1 -/-; seq 16k,
+    largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm,
+    the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 0.5 (0.5 to 0.5)/0.5; seq
+    1k, largest batch that fits (8) 0.3 (0.3 to 0.3)/0.3; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that
+    fits (5) 0.4 (0.4 to 0.4)/0.2; seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (2) 0.2 (0.2 to 0.2)/0.2;
+    seq 8k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 8k, largest batch that fits (1) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 - (-
+    to -)/-; seq 16k, largest batch that fits (1) - (- to -)/-; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that
+    fits (1) - (- to -)/-. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k,
+    batch 1 240/240, as the first base repeat; seq 1k, largest batch that fits (8) 240/240, as the first base repeat; seq
+    2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch that fits (5) 240/240, as the first base repeat;
+    seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch that fits (2) 240/240, as the first base repeat;
+    seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
-  - label: whole sample
-    baseline: 3867.3
-    value: 6617.3
-  seed: null
+  - label: seq 1k, batch 1
+    baseline: 751.4
+    value: 1550.8
+  - label: seq 1k, largest batch that fits (8)
+    baseline: 1573.0
+    value: 4264.3
+  - label: seq 2k, batch 1
+    baseline: 1348.1
+    value: 3064.5
+  - label: seq 2k, largest batch that fits (5)
+    baseline: 1593.4
+    value: 4199.7
+  - label: seq 4k, batch 1
+    baseline: 1603.3
+    value: 4109.3
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 1660.4
+    value: 4184.1
+  - label: seq 8k, batch 1
+    baseline: 1647.8
+    value: 4142.2
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 1647.8
+    value: 4142.2
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -95,12 +161,15 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "data-processing"
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: >-
+    The reference row inkling2-mini-sft-lora-1gpu fixes its data: UltraChat 200k's train_sft split at revision
+    8049631c, packed by the row's config. The kit trains both commits on the same rows and checks that they match.
+    FineWeb is pretraining text that this SFT row does not read.
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -126,7 +195,11 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: >-          # which partner platforms you used, and for what
+    Modal ran the checks the counted run's RTX 6000 PRO (SM120) cannot make: the kernels' GPU tests on one H100 and
+    one B200, an A/B of 7a47510d over the base at six points on one B200, and an A/B of 857baeeb over ce5d2a72 on one
+    B200, about 1.6 B200 hours and 0.2 H100 hours (about $11 of credits). Lovable hosts the writeup, an interactive
+    page of the results.
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -155,17 +228,83 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["https://github.com/marcelroed/gigatoken"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/result.json"]       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/result.json", "competition/result-data-processing.json"]       # paths with logs, traces or profiles
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "pi", model: "gemini-4-carbon"}, {name: "Mistral Vibe", model: "mistral-large-4-0"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: >-           # free form: anything else the judges should know
+  The counted run (competition/result.json, Hugging Face Jobs, 2.2 hours) made 76 launches: 42 counted, 2 warm-ups, 20
+  base launches searching the largest batch, and 12 at 16,384 and 32,768 tokens, which fit neither commit on one card.
+  run.minutes is derived from it: about 2.4 minutes of model download and data before the first launch, and about 1.6
+  minutes for one launch at 8,192 tokens. Against the base, the step-1 loss moved by at most 0.40% (1,024 tokens,
+  batch 8, where the kit allows 1%), and the run's mean loss by at most 0.16% (1,024 tokens, batch 1, 32% of the kit's
+  allowance). The kit prints the step-1 gradient norm without judging it. At 2,048 tokens and batch 5 it is 0.448 on
+  the base and 0.202 on this branch, the same in all three repeats of each side. The base's three points at 8,192
+  tokens a step read 0.202 to 0.259, and the run's median gradient norm at that point is 0.166 on the base and 0.170
+  here. At the other six points the two sides agree within 3.3%. A diagnostic run (HF job 6b146d1e) measured that
+  point on every commit up to 857baeeb, the commit before the grouped GEMM. The base's 0.448 is a spike at one step:
+  the branch's first commit, the fused softcapped SwiGLU, already reads 0.211 there, every later commit up to 857baeeb
+  reads 0.203 to 0.213, and 857baeeb with its six kernel switches off reads 0.210. At batch 4 the base and 857baeeb
+  read 0.220 and 0.228. Before the counted run, each step of the training-loop work was measured by the reference kit
+  in its own Hugging Face Jobs node with one RTX 6000 PRO, at 1,024 and 8,192 tokens and batch 1, 3 repeats a side,
+  every loss check ok. 7a47510d (the softcapped SwiGLU) over db5cca3f: 1.031x and 1.193x. a693c8a9 (the RMSNorm) over
+  c6e0ff58: within noise and 1.138x. ce5d2a72 (the attention residuals) over a693c8a9: within noise and 1.136x.
+  857baeeb (the message gates, the output gate, the L2 clips, the sinks, the SM120 tiles, the joined row gradients,
+  the heads-first relative logits and the short convolutions) over ce5d2a72: 1.109x and 1.461x, and 1.228x and 1.259x
+  on one B200 (Modal). The grouped GEMM, measured as one commit on 7a47510d before it moved onto 857baeeb as 4d83882b,
+  gave 1.506x and 1.053x over 7a47510d. In its own counted run (HF job 6b149abe), whose base rates agree within 0.8%
+  with those of 857baeeb's counted run (HF job 6b1448a7, the same sweep), 4d83882b ran 1.08x to 1.72x as fast per
+  point as 857baeeb, the most at 1,024 and 2,048 tokens and batch 1. The submitted head, 98d34008, follows 4d83882b by
+  three commits: a CPU test that now skips without a cached tokenizer (00c9b225), the weightless RMSNorms taken off
+  the Liger specs, whose registry golden lies under tests/common, which a rerun checks from outside (0a815449), and
+  the same torch call made from Inkling 2's own patches (98d34008). From 2,048 tokens on, the losses and gradient
+  norms of this run equal those of 4d83882b's bit for bit. At 1,024 tokens both sides, the base included, read
+  slightly differently from the earlier jobs. The counted run of 0a815449 (HF job 6b172f15) failed the kit's loss_mean
+  check at 1,024 tokens and batch 8, 0.554% above the base against 0.5% allowed, and a check there (HF job 6b17588e)
+  read the same mean loss on 4d83882b and 98d34008 in all six launches. The commits between 7a47510d and c6e0ff58
+  change only the tokenizer path. The kernels' ten GPU test scripts ran on 857baeeb on an H100 and on a B200 (Modal),
+  and every kernel check passed. Their FSDP2 checks ran on an RTX 5090 only, since the Modal jobs started the scripts
+  without torchrun. The grouped GEMM keeps torch's kernel on those two GPUs. On 4d83882b on one RTX 6000 PRO, 93 of
+  the 110 one-GPU rows of tests/gpu that reach a grouped GEMM, build a tiny MoE model or test Inkling 2's kernels
+  pass, and on 98d34008 the attention residual and message gate kernel tests pass on one RTX 5090. 15 of the other 17
+  fail on 857baeeb as well: DeepGEMM's mxfp8 and mxfp4 recipes, which this GPU lacks, three checks of torch's grouped
+  GEMM tiles, and 12 rows of test_family_packing_isolation.py. The last two are under limitations. competition/result-
+  data-processing.json is the counted run of inkling2-small-data-processing-cpu16 on 4180d5c4, the last commit of the
+  bake work: 3,923.4 to 33,978.9 rows/s, 8.66x, 5 repeats a side, CPUs 0-15 of a Hugging Face Jobs node, every check
+  ok. It was not rerun on the submitted head. The two tokenizer commits after it change the encode only for a
+  tokenizer with an NFC normalizer or Gemma 4's split, which Inkling 2's tokenizer does not have, and the step-time
+  commits do not touch the bake. Inkling-2-Mini ships the same tokenizer files as Inkling-2-Small (the same SHA-256 on
+  the Hub), so a Mini bake runs the same code on the same tokenizer.
+limitations: >-     # free form: where it does not help, what it costs, what you did not test
+  The kernels serve the Inkling 2 family only. The step-time gain was measured on Inkling-2-Mini alone: Small runs the
+  same modules but was not measured. The gain is smallest at 1,024 tokens and batch 1, 2.064x, where the step is
+  shortest. The GLU combines, torch's RMSNorm, the message gates, the attention residuals and the SM120 attention
+  tiles round differently from the release's eager operations (the GLU combines by up to 8.2e-7 relative in fp32 and
+  4.2e-3 in bf16 in the kernel tests), so the kit's loss checks hold the losses within their bands, not bit for bit.
+  In the counted run the step-1 loss moved by up to 0.40% of the base's against the kit's 1% band, so a point outside
+  the sweep could come closer to that limit. The kernels compile for SM90, SM100 and SM120 and were tested on an H100,
+  a B200 and an RTX 5090. The grouped GEMM kernels take bf16 only, run only where torch has no grouped kernel (compute
+  capability other than 9.x and 10.x), and were tested on an RTX 5090 and an RTX 6000 PRO. Their backward records no
+  graph, so a second derivative through the experts raises on every GPU; nothing in Halo takes one. With them,
+  mistral4's two rows of test_family_packing_isolation.py (its default attention and flash_attention_2) fail on SM120,
+  where they pass on 857baeeb. On an RTX 5090, one token's fourth expert in the last MoE layer flips on a bf16 softmax
+  tie, its scores 3.4e-4 apart alone and tied when packed, and its logits move by 5.2e-2 of their largest against the
+  test's 2e-2 bar. On all 168 grouped GEMM calls of that row the kernels' output is within 3.7e-3 of an fp64 product,
+  as torch's is. On the RTX 6000 PRO the same rows fail flash_matches_sdpa_on_one_document instead, which was not
+  traced. A call that a kernel does not cover runs the release's eager path and logs its reason once: a trained or
+  sharded convolution weight, a bias, seq_idx, more than 4 taps, or states that are not plain bf16, fp16 or fp32 CUDA
+  tensors. The dynamic convolution's check of the per-token weights reads the projection's output, so a call it
+  refuses projects twice. The load-time warm-up adds compile time to the model load, which was not measured on its
+  own. H200, B300 and more than one GPU were not measured. For the bake: gigatoken encodes only for tokenizers it
+  reads alike, 39 of the 48 tokenizers in our Hub cache. The others keep the HF encode, among them Command A Plus and
+  two Ling models (split rules gigatoken has no fast path for) and tokenizers whose added tokens match on normalized
+  text. Its ids are compared with the tokenizer's on probe texts when the encoder is built, not on every text. A
+  rebaked dataset gets a new fingerprint, so a training run maps it again even when its rows are the same.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "thinkingmachines/Inkling-2-Small", reference_row: "inkling2-small-data-processing-cpu16"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
