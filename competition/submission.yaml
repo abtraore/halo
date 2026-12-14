@@ -138,11 +138,14 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: >-
-    Modal: one RTX 6000 PRO, 4066 trainer seconds for the selected run, plus evaluation and audit generation.
-    Of 6254 retained Sigma training answers, 970 passed only after verifier feedback.
-    Nebius Token Factory supplied 3335 answers (1826 GLM, 1509 Kimi) and 354 GLM source scenarios.
-    Baseten supplied 1673 GLM answers and 172 Kimi scenarios. Mistral supplied 1246 answers and 253 scenarios.
-    Scenario counts are separate from answer counts.
+    Modal: one RTX 6000 PRO per run, 4066 trainer seconds for the optimized run and about 11170 for the
+    separate stock control. Evaluation and audit generation are outside those intervals.
+    Of 6254 Sigma answers in the training file, 970 passed only after verifier feedback.
+    Nebius Token Factory supplied 3335 answers (1826 GLM, 1509 Kimi), including 461 that needed feedback.
+    Baseten supplied 1673 GLM answers (360 after feedback) and Mistral supplied 1246 (149 after feedback).
+    Separate source scenarios: 354 from Nebius GLM, 172 from Baseten Kimi and 253 from Mistral.
+    These are retained counts, not API requests. See competition/ft_inkling/README.md for the provider code,
+    replay checks, split counts and Modal launcher excerpts.
     White Circle: 36 policy verdicts on 24 training-family answers, plus 12 controls and 9 pilot answers.
     Audit only, not a reward. Hugging Face: base model, source datasets, adapter and training data.
     Lovable: interactive writeup and recorded replay example.

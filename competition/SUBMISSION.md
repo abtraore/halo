@@ -27,7 +27,7 @@ A strict pass requires at least one true positive and no missed events or false 
 | Fresh-family mean F1 | 0.7679 | 0.9265 |
 | Local general answers correct | 176/180 | 173/180 |
 
-[Per-seed results and case ID hashes](ft_inkling_results.json) / [Training log and recipe](ft_inkling_training.json)
+[Per-seed results and case ID hashes](ft_inkling_results.json) / [Training log and recipe](ft_inkling_training.json) / [Teacher counts and Modal launcher excerpts](ft_inkling/README.md)
 
 ## How to reproduce
 
