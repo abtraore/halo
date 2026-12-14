@@ -7,36 +7,45 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: ft-inkling
 - Model: thinkingmachines/Inkling-2-Mini
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
+- Best-use tracks: modal, baseten, nebius, white-circle
 - Team lead: @abtraore
 - Branch of the public fork that holds the final code: ft-inkling
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Inkling-Sigma writes a detection rule from a brief or repairs a noisy rule. The scorer parses the YAML, checks the requested log source and fields, compiles the rule with pySigma and replays it in SQLite. The scorer tests each rule on events withheld from the prompt. I trained an attention LoRA on 2,827 authoring, 3,427 repair and 1,650 general examples. I chose the first epoch checkpoint using local evaluation to limit the drop on general questions.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+A strict pass requires at least one true positive and no missed events or false alerts. Each sampling seed (42, 43, 44) repeats the same 100 standard, 60 fresh-family and 60 general items at data seed 42. Batch size 16, temperature 0.2, top-p 0.95, up to 2048 new tokens for Sigma and 1024 for general questions.
+
+| Metric | Base | Adapter |
+|---|---:|---:|
+| Standard Sigma strict passes | 254/300 | 284/300 |
+| Standard mean F1 | 0.8635 | 0.9759 |
+| Fresh-family strict passes | 135/180 | 165/180 |
+| Fresh-family mean F1 | 0.7679 | 0.9265 |
+| Local general answers correct | 176/180 | 173/180 |
+
+[Per-seed results and case ID hashes](ft_inkling_results.json) / [Training log and recipe](ft_inkling_training.json)
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python3 competition/ft_inkling/run_train.py
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Run from the checkout root in the Halo 1.3.0 Blackwell image on one RTX 6000 PRO. Our optimized checkout took 4,066 seconds for both epochs (exact commit not recorded). The command restores a masked UltraChat span and checks the full input hash. It uses standard kernels with Halo's [segmented-turn fix](https://github.com/whitecircle/halo/commit/dbfe106a552e509cf50cfe4808d459b47b877d0a) backported to train on both reasoning and answers. CPU replay matched token counts at all 294 updates. We did not time this exact checkout end to end. Keep the two-epoch cosine schedule (packed length 4096, batch 2, accumulation 8) and select `checkpoint-147`.
+
+Run `finetune.eval_command` from [the manifest](submission.yaml) with `--model thinkingmachines/Inkling-2-Mini` for the base and `--model abtraore/inkling-2-mini-sigma-lora` for the adapter. Check the adapter against `extra.adapter_revision` first: the command uses the default revision.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+[Halo](https://github.com/whitecircle/halo), [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini), [pySigma](https://github.com/SigmaHQ/pySigma), [SQLite backend](https://github.com/SigmaHQ/pySigma-backend-sqlite), [ARC](https://huggingface.co/datasets/allenai/ai2_arc), [UltraChat](https://huggingface.co/datasets/HuggingFaceH4/ultrachat_200k) and [GSM8K](https://huggingface.co/datasets/openai/gsm8k). Teacher models are in `finetune.generated_with`.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+These are synthetic logs. A rule can pass on the example account and fail on another account. White Circle audited account scope after training, not as a reward. Its revised policy caught only one of seven scope errors on answers held out of policy calibration. General accuracy declined. The organizer's unseen cases may behave differently.
 
 ## Acknowledgment
 

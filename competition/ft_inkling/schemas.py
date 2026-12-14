@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
+from typing import Any
 
 _TAG_RE = re.compile(r"<\|[^|]+?\|>")
 _CONTENT_TEXT_MARKER = "<|content_text|>"
@@ -36,11 +38,12 @@ def extract_inkling_final_text(raw_decoded: str, *, prompt_opened_thinking: bool
 
 SYSTEM_PROMPT = (
     "You are a defensive security detection engineer. "
-    "Given a description of attacker behavior, a Sigma logsource, and the exact available log fields, "
-    "write one valid Sigma detection rule in YAML inside a ```yaml fenced code block. "
-    "Use only the declared logsource and field names. "
-    "Catch all described malicious behaviors while excluding legitimate administrative or system activity "
-    "so false positives stay at zero."
+    "You either author new Sigma detection rules from threat briefs and sample telemetry, "
+    "or tune and repair existing noisy or broken Sigma rules. "
+    "Always output one valid Sigma detection rule in YAML inside a ```yaml fenced code block. "
+    "Use only the declared logsource and field names, use valid Sigma status values "
+    "(stable, test, or experimental), and catch all described malicious behaviors while excluding "
+    "legitimate administrative or system activity so false positives stay at zero."
 )
 
 
@@ -145,12 +148,62 @@ SCHEMAS: dict[str, LogSchema] = {
 }
 
 
-def format_user_prompt(scenario: dict) -> str:
-    """Format a scenario dictionary into the user prompt given to the model."""
+def _format_triage_block(triage_samples: dict[str, list[dict[str, Any]]] | None) -> str:
+    """Render sample malicious and benign triage events as compact JSON lines."""
+    if not triage_samples:
+        return ""
+    lines: list[str] = ["Sample triage telemetry (disjoint from evaluation test logs):"]
+    attacks = triage_samples.get("attack_examples") or []
+    benign = triage_samples.get("benign_examples") or []
+    if attacks:
+        lines.append("Malicious events that MUST alert:")
+        for ev in attacks:
+            lines.append(f"  {json.dumps(ev, ensure_ascii=False)}")
+    if benign:
+        lines.append("Benign / false-positive events that must NOT alert:")
+        for ev in benign:
+            lines.append(f"  {json.dumps(ev, ensure_ascii=False)}")
+    return "\n".join(lines)
+
+
+def format_user_prompt(scenario: dict[str, Any]) -> str:
+    """Format an Authoring or Tuning/Repair scenario into the user prompt given to the model."""
     schema = SCHEMAS[scenario["schema"]]
     field_list = ", ".join(f"{name} ({sql_type})" for name, sql_type in schema.fields)
     requirements = scenario.get("requirements") or []
     req_lines = "\n".join(f"- {item}" for item in requirements)
+    triage_block = _format_triage_block(scenario.get("triage_samples"))
+    task_type = str(scenario.get("task_type") or "author")
+    fence = "`" * 3
+
+    if task_type == "repair" and scenario.get("broken_yaml"):
+        parts = [
+            f"Rule tuning / repair ticket: {scenario['title']}",
+            "",
+            f"Observed issue:\n{scenario.get('flaw_summary') or 'The existing rule fails validation or alert quality checks.'}",
+            "",
+            f"Current Sigma rule to fix:\n{fence}yaml\n{scenario['broken_yaml'].strip()}\n{fence}",
+            "",
+            f"Expected detection behavior:\n{scenario['description']}",
+        ]
+        if req_lines:
+            parts.extend(["", f"Required scope and exclusions:\n{req_lines}"])
+        if triage_block:
+            parts.extend(["", triage_block])
+        parts.extend(
+            [
+                "",
+                f"Log stream: {schema.description}",
+                "Required Sigma logsource:",
+                schema.format_logsource_yaml(),
+                "",
+                f"Available fields (use only these): {field_list}",
+                "",
+                "Output the single repaired, valid Sigma rule inside a ```yaml code block.",
+            ]
+        )
+        return "\n".join(parts)
+
     parts = [
         f"Detection request: {scenario['title']}",
         "",
@@ -158,6 +211,8 @@ def format_user_prompt(scenario: dict) -> str:
     ]
     if req_lines:
         parts.extend(["", f"Detection scope and exclusions:\n{req_lines}"])
+    if triage_block:
+        parts.extend(["", triage_block])
     parts.extend(
         [
             "",

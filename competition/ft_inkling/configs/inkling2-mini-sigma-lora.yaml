@@ -1,10 +1,12 @@
-# Inkling-2-Mini LoRA SFT recipe for ft-inkling (Sigma detection rules + general preservation mix).
-# Modeled on examples/sft/inkling2/inkling2-mini-1gpu-lora.yaml for 1 GPU (RTX PRO 6000 96 GB, H200 141 GB, or B200 180 GB).
-# Launch inside the public Halo 1.3.0 image:
-#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True python scripts/training/sft.py competition/ft_inkling/configs/inkling2-mini-sigma-lora.yaml
+# Inkling-2-Mini LoRA SFT recipe for ft-inkling (Sigma rule authoring + tuning/repair + general preservation).
+# One RTX 6000 PRO on Halo 1.3.0. Evaluation used an adapter trained with the opt-inkling kernels.
+# This branch uses standard kernels and backports Halo dbfe106a to label the complete assistant turn.
+# From the checkout root inside public.ecr.aws/whitecircle/halo:blackwell-1.3.0:
+#   python3 competition/ft_inkling/run_train.py
 
 # --- Model ---
 model_name_or_path: thinkingmachines/Inkling-2-Mini
+model_revision: fcd43a4241eb71e9f56f5f4d4bb125438cc613d9
 pad_token: "<|endoftext|>"
 moe_balancing: none
 
@@ -15,31 +17,30 @@ lora_alpha: 32
 lora_dropout: 0.0
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear'
 
-# --- Dataset (update repo ID once the verified dataset is uploaded to Hugging Face) ---
-dataset:
-- abtraore/ft-inkling-sigma-sft@train
+# Split only train.jsonl (7,904 rows) into 7,508 train and 396 held out. Do not mix in val.jsonl.
+# run_train.py supplies the verified local dataset path. The Hub copy omits a contact detail.
 conversation_field: messages
 assistant_message_template: "<|message_model|>"
 test_size: 0.05
 dataset_num_proc: 8
 
-# --- Sequence & batching (packed rows keep each example isolated via inkling2_relative_flex + conv patches) ---
+# --- Sequence & batching ---
 packing: true
 max_length: 4096
-per_device_train_batch_size: 1
-per_device_eval_batch_size: 1
-gradient_accumulation_steps: 16
+per_device_train_batch_size: 2
+per_device_eval_batch_size: 2
+gradient_accumulation_steps: 8
 gradient_checkpointing_kwargs:
   use_reentrant: true
 
 # --- Optimizer, schedule & seed ---
 seed: 42
-learning_rate: 1.0e-04
+learning_rate: 5.0e-05
 lr_scheduler_type: cosine
-warmup_ratio: 0.05
-num_train_epochs: 3.0
+warmup_steps: 16
+num_train_epochs: 2.0
 
-# --- Checkpointing & logging ---
+# Score checkpoint-147 (epoch 1). Both epochs set the cosine schedule, so keep num_train_epochs at 2.
 output_dir: /tmp/ft-inkling-checkpoints/inkling2-mini-sigma-lora
 save_strategy: epoch
 save_total_limit: 3

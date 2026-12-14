@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
+import yaml
 
+from competition.ft_inkling import run_train
 from competition.ft_inkling.build_dataset import main as build_dataset_main
 from competition.ft_inkling.check_contamination import audit_dataset, scan_text_for_secrets_and_pii
 from competition.ft_inkling.eval_model import main as eval_main
@@ -241,6 +245,71 @@ def test_eval_cli_oracle_and_responses_roundtrip(tmp_path: Path) -> None:
     assert rescore_summary["splits"]["eval"]["across_seeds"]["strict_pass_rate"]["mean"] == 1.0
 
 
+@pytest.mark.parametrize("model", ["thinkingmachines/Inkling-2-Mini", "example/adapter"])
+def test_eval_uses_training_revision_only_for_the_base(model: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    module = Mock()
+    runner = module.HaloModelRunner.return_value
+    runner.generate_batch.return_value = ([""], {})
+    monkeypatch.setitem(sys.modules, "competition.ft_inkling.halo_runner", module)
+    eval_main(["--model", model, "--split", "eval", "--count", "1"])
+    revision = "fcd43a4241eb71e9f56f5f4d4bb125438cc613d9" if model == "thinkingmachines/Inkling-2-Mini" else None
+    module.HaloModelRunner.assert_called_once_with(model, revision=revision)
+    assert [call.kwargs["seed"] for call in runner.generate_batch.call_args_list] == [42, 43, 44]
+
+
+def test_training_pointer_checks_source_and_restores_exact_bytes(monkeypatch: pytest.MonkeyPatch) -> None:
+    prompt = "Read SAMPLE once."
+    row = {"id": "ultrachat-think-5293", "messages": [{"content": prompt}, {"content": "SAMPLE"}]}
+    line = (json.dumps(row) + "\n").encode()
+    original = b"{}\n" * 118 + line + b"{}\n"
+    masked = original.replace(b"SAMPLE", b"[ULTRACHAT_SOURCE_SPAN]")
+    parts = {"_MASKED_SHA": masked, "_PROMPT_SHA": prompt.encode(), "_ROW_SHA": line, "_TRAIN_SHA": original}
+    for name, data in parts.items():
+        monkeypatch.setattr(run_train, name, hashlib.sha256(data).hexdigest())
+    source = Mock(return_value=prompt)
+    monkeypatch.setattr(run_train, "_load_source_prompt", source)
+    with pytest.raises(ValueError, match="masked train.jsonl"):
+        run_train.restore_training_file(masked + b"\n")
+    source.assert_not_called()
+    assert run_train.restore_training_file(masked) == original
+    source.return_value = "Read OTHER once."
+    with pytest.raises(ValueError, match="UltraChat prompt"):
+        run_train.restore_training_file(masked)
+    source.return_value = prompt
+    monkeypatch.setattr(run_train, "_TRAIN_SHA", "invalid")
+    with pytest.raises(ValueError, match="training input"):
+        run_train.restore_training_file(masked)
+
+
+def test_training_wrapper_uses_only_verified_input(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    masked = tmp_path / "train.jsonl"
+    masked.write_bytes(b"masked")
+    restore = Mock(return_value=b"verified")
+    monkeypatch.setattr(run_train, "restore_training_file", restore)
+    launches = []
+
+    def check_launch(command, *, check, env):
+        assert check and command[:2] == [sys.executable, "scripts/training/sft.py"]
+        config = Path(command[2])
+        recipe = yaml.safe_load(config.read_text())
+        assert recipe["test_size"] == 0.05 and recipe["seed"] == 42 and recipe["num_train_epochs"] == 2
+        (train,) = recipe["dataset"]
+        assert Path(train).read_bytes() == b"verified"
+        assert Path(train).parent == Path(env["HF_DATASETS_CACHE"]).parent == config.parent
+        launches.append(config)
+
+    monkeypatch.setattr(subprocess, "run", check_launch)
+    argv = ["run_train.py", "--train-file", str(masked)]
+    monkeypatch.setattr(sys, "argv", [*argv, "--check-only"])
+    run_train.main()
+    restore.assert_called_once_with(b"masked")
+    assert not launches
+    monkeypatch.setattr(sys, "argv", argv)
+    run_train.main()
+    assert len(launches) == 1 and not launches[0].parent.exists()
+    assert masked.read_bytes() == b"masked"
+
+
 def test_run_eval_shell_wrapper(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[3]
     script = repo_root / "competition" / "ft_inkling" / "run_eval.sh"
@@ -267,6 +336,7 @@ def test_run_eval_shell_wrapper(tmp_path: Path) -> None:
     )
     parsed = json.loads(proc.stdout)
     assert parsed["splits"]["eval"]["across_seeds"]["mean_f1"]["mean"] == 1.0
+    assert parsed["sampling"] == {"batch_size": 16, "max_new_tokens": 2048, "temperature": 0.2, "top_p": 0.95}
 
 
 def test_contamination_audit_and_secret_scanner() -> None:
@@ -311,3 +381,30 @@ def test_build_dataset_oracle_pipeline(tmp_path: Path) -> None:
     assert manifest["audit"]["clean"] is True
     assert (out_dir / "train.jsonl").is_file()
     assert (out_dir / "val.jsonl").is_file()
+
+
+def test_author_and_repair_split_invariants() -> None:
+    eval_scs = generate_scenarios("eval", seed=42, count=100, include_oracle=True)
+    authors = [sc for sc in eval_scs if sc["task_type"] == "author"]
+    repairs = [sc for sc in eval_scs if sc["task_type"] == "repair"]
+    assert len(authors) == 50
+    assert len(repairs) == 50
+
+    for sc in eval_scs:
+        triage = sc["triage_samples"]
+        assert len(triage["attack_examples"]) >= 1
+        assert len(triage["benign_examples"]) >= 1
+        schema_fields = SCHEMAS[sc["schema"]].field_names
+        # Check scored events have >= 4 positives and >= 6 hard negatives after triage split.
+        assert sum(1 for e in sc["events"] if e["label"] == 1) >= 4
+        assert sum(1 for e in sc["events"] if e["label"] == 0) >= 10
+        prompt = format_user_prompt(sc)
+        assert "Sample triage telemetry" in prompt
+        for field_name in schema_fields:
+            assert field_name in prompt
+        if sc["task_type"] == "repair":
+            assert "Current Sigma rule to fix:" in prompt
+            broken_res = score_rule(sc["broken_yaml"], sc)
+            assert not broken_res.strict_pass, f"Broken rule passed on {sc['scenario_id']} ({sc['flaw_kind']})"
+            oracle_res = score_rule(sc["oracle_yaml"], sc)
+            assert oracle_res.strict_pass, f"Oracle failed on {sc['scenario_id']}: {oracle_res.error}"

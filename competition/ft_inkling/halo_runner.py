@@ -8,7 +8,8 @@ import random
 from typing import Any
 
 import torch
-from huggingface_hub import snapshot_download
+from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub.errors import RemoteEntryNotFoundError
 from peft import PeftConfig
 from transformers import PreTrainedModel, PreTrainedTokenizerBase
 
@@ -47,8 +48,8 @@ def _resolve_local_or_hub_adapter(model_path: str) -> str | None:
             return model_path
         return None
     try:
-        PeftConfig.from_pretrained(model_path)
-    except Exception:
+        hf_hub_download(repo_id=model_path, filename=ADAPTER_CONFIG_FILE)
+    except RemoteEntryNotFoundError:
         return None
     return snapshot_download(repo_id=model_path)
 
@@ -97,12 +98,20 @@ def _set_seed(seed: int) -> None:
 class HaloModelRunner:
     """Loads Inkling-2-Mini (base or PEFT adapter merged in memory) and runs batched generation."""
 
-    def __init__(self, model_path: str, *, device: str = "cuda:0", dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(
+        self,
+        model_path: str,
+        *,
+        revision: str | None = None,
+        device: str = "cuda:0",
+        dtype: torch.dtype = torch.bfloat16,
+    ) -> None:
         self.model_path = model_path
         self.device = device
         self.dtype = dtype
 
-        adapter_dir = _resolve_local_or_hub_adapter(model_path)
+        # A pinned base needs no adapter probe, including when replayed from the offline Hub cache.
+        adapter_dir = None if revision else _resolve_local_or_hub_adapter(model_path)
         if adapter_dir is not None:
             logger.info("Detected PEFT adapter at %s; loading base and merging in memory.", adapter_dir)
             peft_config = PeftConfig.from_pretrained(adapter_dir)
@@ -155,9 +164,10 @@ class HaloModelRunner:
                 excuse_task_head=True,
                 dtype=dtype,
                 device_map=device,
+                revision=revision,
             )
             apply_family_patches(self.model.config, None)
-            processing_class = load_processing_class(model_path, trust_remote_code=False)
+            processing_class = load_processing_class(model_path, trust_remote_code=False, revision=revision)
             if processing_class is None:
                 raise OSError(f"Could not load tokenizer/processor from {model_path}.")
             self.base_model_path = model_path
@@ -189,7 +199,7 @@ class HaloModelRunner:
         prompts: list[tuple[str, str]],
         *,
         seed: int,
-        batch_size: int = 8,
+        batch_size: int = 16,
         max_new_tokens: int = 2048,
         temperature: float = 0.2,
         top_p: float = 0.95,

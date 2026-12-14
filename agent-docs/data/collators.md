@@ -438,8 +438,8 @@ the model stops at `<|tool_response>`, the client writes the reply, and the mode
 `<tool_response|>`. Mistral 4's hub template does the same after `</s>`
 (`[TOOL_RESULTS]…[/TOOL_RESULTS]ANSWER</s>`).
 
-`resolve_span_bounds` (`halo/data/completion_spans.py`) reads both bounds, the turn opener and this
-block (`find_injected_block`), off the tokenizer and chat template once per collator, tree map or bake.
+`resolve_span_bounds` (`halo/data/completion_spans.py`) reads the turn opener, this block
+(`find_injected_block`) and any segment closer from the tokenizer and template once per collator, tree map or bake.
 The block probe renders one tool round with two answers; where the call's span ends at a
 stop and neither a terminator nor the marker's first token comes between that stop and the answer, the
 stop is the block's opener, its last special token its closer, and its first token, where special, its
@@ -452,6 +452,13 @@ terminator, which no reply holds. Every completion route takes both bounds: the 
 collators, the VLM and self-distillation collators, tree rows and both offline bakes. A template that
 opens a new turn for the answer, or renders no tool round, yields no block, and its spans end at their
 terminators alone.
+
+Some templates write a single assistant turn in segments. Inkling-2 opens both reasoning and answer
+with `<|message_model|>`. The intervening `<|end_message|>` ends the segment, not the turn.
+`find_segment_closer` probes a reply with reasoning to identify this special token. When it immediately
+precedes the next assistant marker in the same turn, the marker-bound policies join the segments.
+Training includes the reasoning, the inner marker and the answer through `<|content_model_end_sampling|>`.
+The packed collator applies this rule separately within each document.
 
 Every completion mask locates its spans with `resolve_completion_spans` in `halo/data/completion_spans.py`, under one
 of three declared policies:

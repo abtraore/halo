@@ -9,6 +9,7 @@ from typing import Any
 
 import yaml
 
+from competition.ft_inkling.repair_tasks import build_repair_variant, split_triage_samples
 from competition.ft_inkling.schemas import SCHEMAS
 
 _SPLIT_DEFAULTS: dict[str, int] = {
@@ -4662,10 +4663,13 @@ def generate_scenarios(
     seed: int = 42,
     count: int | None = None,
     include_oracle: bool = False,
+    task_mode: str = "mixed",
 ) -> list[dict[str, Any]]:
-    """Deterministically generate parametric defensive Sigma detection scenarios for one split."""
+    """Deterministically generate parametric defensive Sigma Authoring and Tuning/Repair scenarios."""
     if split not in _SPLIT_DEFAULTS:
         raise ValueError(f"Unknown split {split!r}; expected one of 'train', 'eval', 'fresh'.")
+    if task_mode not in ("mixed", "author", "repair"):
+        raise ValueError(f"Unknown task_mode {task_mode!r}; expected 'mixed', 'author', or 'repair'.")
 
     target_count = _SPLIT_DEFAULTS[split] if count is None else int(count)
     if target_count < 0:
@@ -4689,8 +4693,8 @@ def generate_scenarios(
         blueprint = spec.builder(rng)
         n_pos = len(blueprint.positives)
         n_hn = len(blueprint.hard_negatives)
-        bg_low = max(16, 32 - n_pos - n_hn)
-        bg_high = min(24, 45 - n_pos - n_hn)
+        bg_low = max(16, 36 - n_pos - n_hn)
+        bg_high = min(24, 46 - n_pos - n_hn)
         n_bg = rng.randint(bg_low, bg_high)
 
         bg_events = _BG_GENERATORS[spec.schema](rng, n_bg)
@@ -4700,7 +4704,7 @@ def generate_scenarios(
         rng.shuffle(combined)
 
         schema_fields = SCHEMAS[spec.schema].field_names
-        ordered_events: list[dict[str, Any]] = []
+        all_events: list[dict[str, Any]] = []
         for ev_idx, ev in enumerate(combined, start=1):
             row: dict[str, Any] = {
                 "event_id": ev_idx,
@@ -4709,28 +4713,40 @@ def generate_scenarios(
             }
             for fname in schema_fields:
                 row[fname] = ev[fname]
-            ordered_events.append(row)
+            all_events.append(row)
+
+        triage_samples, scored_events = split_triage_samples(all_events, spec.schema, rng)
+        task_type = ("author" if idx % 2 == 0 else "repair") if task_mode == "mixed" else task_mode
+
+        oracle_yaml = _render_oracle_yaml(
+            title=blueprint.title,
+            description=blueprint.description,
+            schema_name=spec.schema,
+            detection=blueprint.detection,
+            level=blueprint.level,
+            tactic=spec.tactic,
+        )
 
         item: dict[str, Any] = {
             "scenario_id": f"{split}-{spec.family_id}-{idx:04d}",
             "split": split,
+            "task_type": task_type,
             "family_id": spec.family_id,
             "tactic": spec.tactic,
             "schema": spec.schema,
             "title": blueprint.title,
             "description": blueprint.description,
             "requirements": list(blueprint.requirements),
-            "events": ordered_events,
+            "triage_samples": triage_samples,
+            "events": scored_events,
         }
+        if task_type == "repair":
+            repair_info = build_repair_variant(oracle_yaml, item, triage_samples, rng)
+            item["broken_yaml"] = repair_info["broken_yaml"]
+            item["flaw_kind"] = repair_info["flaw_kind"]
+            item["flaw_summary"] = repair_info["flaw_summary"]
         if include_oracle:
-            item["oracle_yaml"] = _render_oracle_yaml(
-                title=blueprint.title,
-                description=blueprint.description,
-                schema_name=spec.schema,
-                detection=blueprint.detection,
-                level=blueprint.level,
-                tactic=spec.tactic,
-            )
+            item["oracle_yaml"] = oracle_yaml
         scenarios.append(item)
 
     return scenarios

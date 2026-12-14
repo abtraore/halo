@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from competition.ft_inkling.general_eval import (
     GENERAL_SYSTEM_PROMPT,
     aggregate_general_scores,
@@ -23,6 +25,8 @@ from competition.ft_inkling.schemas import SYSTEM_PROMPT, format_user_prompt
 from competition.ft_inkling.scorer import ScoreResult, aggregate_scores, score_rule
 
 logger = logging.getLogger(__name__)
+
+_RECIPE = Path(__file__).with_name("configs") / "inkling2-mini-sigma-lora.yaml"
 
 
 def _parse_seeds(raw: str) -> list[int]:
@@ -102,12 +106,18 @@ def _evaluate_sigma_split(
         per_schema: dict[str, dict[str, float | int]] = {}
         for schema_name in sorted({r.schema for r in results}):
             per_schema[schema_name] = aggregate_scores([r for r in results if r.schema == schema_name])
+        per_task_type: dict[str, dict[str, float | int]] = {}
+        for ttype in sorted({str(sc.get("task_type") or "author") for sc in scenarios}):
+            per_task_type[ttype] = aggregate_scores(
+                [r for r, sc in zip(results, scenarios, strict=True) if str(sc.get("task_type") or "author") == ttype]
+            )
 
         per_seed_summaries[str(seed)] = {
             "seed": seed,
             "elapsed_s": elapsed_s,
             "generation_stats": gen_stats,
             "metrics": agg,
+            "per_task_type": per_task_type,
             "per_schema": per_schema,
         }
 
@@ -118,6 +128,8 @@ def _evaluate_sigma_split(
                     record = {
                         "seed": seed,
                         "split": split,
+                        "task_type": sc.get("task_type", "author"),
+                        "flaw_kind": sc.get("flaw_kind"),
                         "scenario_id": sc["scenario_id"],
                         "family_id": sc["family_id"],
                         "schema": sc["schema"],
@@ -230,9 +242,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Evaluate a base or LoRA-adapted Inkling-2-Mini model on ft-inkling Sigma and general checks."
     )
+    recipe = yaml.safe_load(_RECIPE.read_text(encoding="utf-8"))
+    parser.set_defaults(base_model=recipe["model_name_or_path"], base_revision=recipe["model_revision"])
     parser.add_argument(
         "--model",
-        default="thinkingmachines/Inkling-2-Mini",
+        default=recipe["model_name_or_path"],
         help="HF Hub model/adapter ID or local checkpoint/adapter path.",
     )
     parser.add_argument(
@@ -258,7 +272,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional item count override per split (default: eval=100, fresh=60, general=60).",
     )
-    parser.add_argument("--batch_size", type=int, default=8, help="Generation batch size.")
+    parser.add_argument("--batch_size", type=int, default=16, help="Generation batch size.")
     parser.add_argument("--max_new_tokens", type=int, default=2048, help="Maximum generated tokens per prompt.")
     parser.add_argument("--temperature", type=float, default=0.2, help="Sampling temperature (0.0 for greedy).")
     parser.add_argument("--top_p", type=float, default=0.95, help="Nucleus sampling top_p.")
@@ -303,7 +317,8 @@ def main(argv: list[str] | None = None) -> int:
         # Lazy import because host environments outside the Halo Docker image lack torch/halo.
         from competition.ft_inkling.halo_runner import HaloModelRunner  # noqa: PLC0415
 
-        runner = HaloModelRunner(args.model)
+        revision = args.base_revision if args.model == args.base_model else None
+        runner = HaloModelRunner(args.model, revision=revision)
 
     splits_to_run = ["eval", "fresh", "general"] if args.split == "all" else [args.split]
     report: dict[str, Any] = {

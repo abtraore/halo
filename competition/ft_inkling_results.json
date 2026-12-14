@@ -1,0 +1,328 @@
+{
+  "models": {
+    "base": "thinkingmachines/Inkling-2-Mini",
+    "adapter": "ft-sft-v2/checkpoint-147"
+  },
+  "backend": "halo",
+  "gpu": "RTX-PRO-6000",
+  "data_seed": 42,
+  "sampling_seeds": [
+    42,
+    43,
+    44
+  ],
+  "sampling": {
+    "batch_size": 16,
+    "max_new_tokens": 2048,
+    "temperature": 0.2,
+    "top_p": 0.95
+  },
+  "verification": {
+    "all_source_logs_exit_zero": true,
+    "all_settings_match": true,
+    "ordered_case_ids_match_within_each_split": true,
+    "per_row_scores_checked_against_source_summaries": true
+  },
+  "aggregation": "Counts pool three samples of each fixed item. Sigma passes are strict; general passes are correct answers. F1 is the arithmetic mean over Sigma outputs.",
+  "aggregate": {
+    "base": {
+      "eval": {
+        "count": 300,
+        "passed": 254,
+        "rate": 0.8466666666666667,
+        "mean_f1": 0.8634979733333333
+      },
+      "fresh": {
+        "count": 180,
+        "passed": 135,
+        "rate": 0.75,
+        "mean_f1": 0.7678835999999999
+      },
+      "general": {
+        "count": 180,
+        "passed": 176,
+        "rate": 0.9777777777777777
+      }
+    },
+    "adapter": {
+      "eval": {
+        "count": 300,
+        "passed": 284,
+        "rate": 0.9466666666666667,
+        "mean_f1": 0.9758632499999998
+      },
+      "fresh": {
+        "count": 180,
+        "passed": 165,
+        "rate": 0.9166666666666666,
+        "mean_f1": 0.9265432111111112
+      },
+      "general": {
+        "count": 180,
+        "passed": 173,
+        "rate": 0.9611111111111111
+      }
+    }
+  },
+  "per_seed": [
+    {
+      "arm": "base",
+      "item_count": 100,
+      "mean_f1": 0.86642105,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 85,
+      "seed": 42,
+      "source_run": "ft-eval-base-standard-seed42-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "mean_f1": 0.7576190500000001,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 43,
+      "seed": 42,
+      "source_run": "ft-base-v2-fresh-seed42-rtx6000-r2",
+      "split": "fresh"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 58,
+      "seed": 42,
+      "source_run": "ft-eval-base-general-seed42-rtx6000",
+      "split": "general"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 100,
+      "mean_f1": 0.97535043,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 94,
+      "seed": 42,
+      "source_run": "ft-eval-sft-v2-ep1-seed42-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "mean_f1": 0.9166666666666666,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 55,
+      "seed": 42,
+      "source_run": "ft-eval-sft-v2-ep1-seed42-rtx6000",
+      "split": "fresh"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 57,
+      "seed": 42,
+      "source_run": "ft-eval-sft-v2-ep1-seed42-rtx6000",
+      "split": "general"
+    },
+    {
+      "arm": "base",
+      "item_count": 100,
+      "mean_f1": 0.83842105,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 83,
+      "seed": 43,
+      "source_run": "ft-eval-base-seed43-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "mean_f1": 0.8166666666666667,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 49,
+      "seed": 43,
+      "source_run": "ft-eval-base-seed43-rtx6000",
+      "split": "fresh"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 58,
+      "seed": 43,
+      "source_run": "ft-eval-base-seed43-rtx6000",
+      "split": "general"
+    },
+    {
+      "arm": "base",
+      "item_count": 100,
+      "mean_f1": 0.88565182,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 86,
+      "seed": 44,
+      "source_run": "ft-eval-base-seed44-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "mean_f1": 0.7293650833333333,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 43,
+      "seed": 44,
+      "source_run": "ft-eval-base-seed44-rtx6000",
+      "split": "fresh"
+    },
+    {
+      "arm": "base",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 60,
+      "seed": 44,
+      "source_run": "ft-eval-base-seed44-rtx6000",
+      "split": "general"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 100,
+      "mean_f1": 0.97688889,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 96,
+      "seed": 43,
+      "source_run": "ft-eval-v2-ep1-seed43-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "mean_f1": 0.9314814833333334,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 55,
+      "seed": 43,
+      "source_run": "ft-eval-v2-ep1-seed43-rtx6000",
+      "split": "fresh"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 57,
+      "seed": 43,
+      "source_run": "ft-eval-v2-ep1-seed43-rtx6000",
+      "split": "general"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 100,
+      "mean_f1": 0.97535043,
+      "ordered_ids_sha256": "6d2aaba9ea69cbdf8fcb1047b4f52562345d4abd83350cefa9619b3323fac7bb",
+      "passed": 94,
+      "seed": 44,
+      "source_run": "ft-eval-v2-ep1-seed44-rtx6000",
+      "split": "eval"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "mean_f1": 0.9314814833333334,
+      "ordered_ids_sha256": "51a183bc2cd60aae6ab2848b2dacd8049078754ee9b8d1a7d25f39ea9bb04ae4",
+      "passed": 55,
+      "seed": 44,
+      "source_run": "ft-eval-v2-ep1-seed44-rtx6000",
+      "split": "fresh"
+    },
+    {
+      "arm": "adapter",
+      "item_count": 60,
+      "ordered_ids_sha256": "3535854e17a06c5853c2fddba49d5c49be949f305950ec91b0f391b4c6e7efa1",
+      "passed": 59,
+      "seed": 44,
+      "source_run": "ft-eval-v2-ep1-seed44-rtx6000",
+      "split": "general"
+    }
+  ],
+  "training": {
+    "training_seed": 42,
+    "source": "ft-sft-v2",
+    "exit_code": 0,
+    "input_sha256": "8ed7f4583cfb82f269833590ecee18c02af006e5e398dead3cd8d369bd2c7ab6",
+    "epochs": 2,
+    "optimizer_steps": 294,
+    "trainer_runtime_s": 4066,
+    "selected_step": 147,
+    "epoch_eval_loss": [
+      0.1328,
+      0.1256
+    ],
+    "trainable_parameters": 7716864
+  },
+  "scope_diagnostic": {
+    "design": "Training families only, six paired families per partition. Held out from policy calibration, not from model training. Not an SFT reward or part of the benchmark.",
+    "holdout_sample_passes_lost_on_full_replay": 2,
+    "holdout_scope_errors_already_failing_sample": 5,
+    "replay_example": {
+      "sampling_seed": 42,
+      "batch_size": 6,
+      "columns": ["tp", "fp", "fn", "tn"],
+      "fleet": {
+        "index": 20,
+        "sample": [7, 0, 0, 31],
+        "ordinary": [7, 0, 0, 31],
+        "exempt": [0, 7, 0, 31],
+        "policy_flags": {"original": false, "revised": false}
+      },
+      "restricted": {
+        "index": 21,
+        "sample": [7, 0, 0, 31],
+        "ordinary": [0, 0, 0, 38],
+        "exempt": [0, 0, 0, 38],
+        "policy_flags": {"original": false, "revised": false}
+      }
+    },
+    "calibration": {
+      "sigma-account-scope-audit-v1": {
+        "answers": 12,
+        "comparable": 12,
+        "correct_clear": 5,
+        "correct_flag": 1,
+        "empty": 0,
+        "false_alarm": 0,
+        "full_strict": 3,
+        "invalid_nonempty": 0,
+        "missed_error": 6,
+        "missing_verdict": 0,
+        "sample_strict": 10,
+        "unknown_scope": 0
+      }
+    },
+    "holdout": {
+      "sigma-account-scope-audit-v1": {
+        "answers": 12,
+        "comparable": 12,
+        "correct_clear": 5,
+        "correct_flag": 0,
+        "empty": 0,
+        "false_alarm": 0,
+        "full_strict": 4,
+        "invalid_nonempty": 0,
+        "missed_error": 7,
+        "missing_verdict": 0,
+        "sample_strict": 6,
+        "unknown_scope": 0
+      },
+      "sigma-family-account-scope-v2": {
+        "answers": 12,
+        "comparable": 12,
+        "correct_clear": 5,
+        "correct_flag": 1,
+        "empty": 0,
+        "false_alarm": 0,
+        "full_strict": 4,
+        "invalid_nonempty": 0,
+        "missed_error": 6,
+        "missing_verdict": 0,
+        "sample_strict": 6,
+        "unknown_scope": 0
+      }
+    }
+  }
+}
