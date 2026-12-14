@@ -12,6 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: modal, lovable
 - Team lead: @abtraore
 - Branch of the public fork that holds the final code: opt-inkling
+- Redacted agent logs (tar.gz): [shared sessions](https://huggingface.co/datasets/abtraore/halo-agent-trajectories/resolve/0eeaca59f658a65678694a5acead89a55b7f8b21/shared.tar.gz) and [kernel optimization sessions](https://huggingface.co/datasets/abtraore/halo-agent-trajectories/resolve/0eeaca59f658a65678694a5acead89a55b7f8b21/opt-inkling.tar.gz)
 
 ## What changed and why
 
