@@ -7,7 +7,7 @@
 # are. Section 7 also says which submission is judged.
 #
 # You submit by pushing your final code, with this file filled in, to your public fork before the cutoff,
-# Dec 10, 11:59 PM CET. Pull requests are not submissions, and nothing replies when you push. The judges
+# Dec 14, 03:59 AST. Pull requests are not submissions, and nothing replies when you push. The judges
 # rerun and measure your submission after the cutoff.
 #
 # Nothing checks this file before then. Keep to the fields below and to the type of each value: a key this
@@ -31,7 +31,7 @@ track: "opt-inkling"
 partner_tracks: ["modal", "lovable"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton kernels for Inkling 2's gates, residuals, clips, sinks, short convolutions and expert GEMMs train Inkling-2-Mini 2.46x faster on one RTX 6000 PRO"
+title: "Fused kernels and grouped expert products raise Inkling-2-Mini LoRA step throughput by 2.46x on one RTX 6000 PRO"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
 description: >-
@@ -54,7 +54,7 @@ description: >-
   keeps torch's kernel on 9.x and 10.x and for any product torch refuses. The GPU tests hold the short convolutions
   and the attention sinks to the release's bits, and the L2 clips wherever no row clips, the message gates, the
   attention residuals and the grouped GEMMs to an fp64 reference, and the GLU combines to the eager result within
-  rounding. The load-time warm-up compiles every kernel, so no training step compiles one. The residual kernels also
+  rounding. The load-time warm-up compiles every kernel, so no training step compiles one. The measured changes together
   lower the peak memory at 8,192 tokens from 84.2 to 76.8 GiB. The entry keeps its raw-text bake work as a second
   optimization (halo/data/pipeline/): gigatoken's encode under the default tokenizer_backend: hf wherever it gives the
   tokenizer's own ids, map workers balanced by text, a pack that bins rows from their lengths alone, and a lighter map
@@ -196,11 +196,13 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: >-          # which partner platforms you used, and for what
-    Modal ran the checks the counted run's RTX 6000 PRO (SM120) cannot make: the kernels' GPU tests on one H100 and
-    one B200, an A/B of 7a47510d over the base at six points on one B200, and an A/B of 857baeeb over ce5d2a72 on one
-    B200, about 1.6 B200 hours and 0.2 H100 hours (about $11 of credits). Lovable hosts the writeup, an interactive
-    page of the results.
-  url: ""           # where to look at what you built, for example a demo
+    Hugging Face Jobs ran the scored RTX 6000 PRO benchmark. Modal ran separate kernel checks on one H100 and
+    one B200, plus two B200 comparisons: 7a47510d against the base at six settings and 857baeeb against ce5d2a72
+    at two settings. Those checks used about 1.6 B200 hours and 0.2 H100 hours (about $11 in credits).
+    The two completed Sigma runs used about 4.23 RTX PRO 6000 trainer hours on Modal, excluding evaluation.
+    Lovable hosts the interactive GPU timeline, paired training curves and budget calculator.
+    Launcher excerpts, test limits and figure links: competition/PLATFORMS.md.
+  url: "https://inkling-mini-kernels.lovable.app/"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -229,15 +231,29 @@ final_review: false
 #      for example trajectories.tar.gz.
 trajectories: []
 builds_on: ["https://github.com/marcelroed/gigatoken"]       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://inkling-mini-kernels.lovable.app/"  # Public Lovable article, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/result.json", "competition/result-data-processing.json"]       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "pi", model: "gemini-4-carbon"}, {name: "Mistral Vibe", model: "mistral-large-4-0"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+artifacts: ["competition/result.json", "competition/result-data-processing.json", "competition/sigma-training.json"]       # paths with logs, traces or profiles
+agents:
+  - {name: "Claude Code", model: "claude-opus-5-5"}
+  - {name: "Claude Code", model: "claude-fable-5-2"}
+  - {name: "Claude Code", model: "claude-haiku-5-5"}
+  - {name: "pi", model: "gemini-4-carbon"}
+  - {name: "pi", model: "gemini-4-neon"}
+  - {name: "pi", model: "gpt-6.2-astra"}
+  - {name: "Mistral Vibe", model: "mistral-large-4-0"}
+  - {name: "Slopper", model: "gpt-6.3-astra"}
 notes: >-           # free form: anything else the judges should know
-  The counted run (competition/result.json, Hugging Face Jobs, 2.2 hours) made 76 launches: 42 counted, 2 warm-ups, 20
+  The benchmark compared db5cca3f with 98d34008, the measured code revision, not the later submission commit.
+  Separately, two epochs of Inkling-Sigma training took about 11170 trainer seconds on db5cca3f and 4066 on an
+  optimized checkout (exact SHA not logged). The 294-step comparison in competition/sigma-training.json is not
+  a scored result or an equivalence test. At $3.39 per GPU hour the trainer intervals cost an estimated $10.52
+  and $3.83, excluding setup, CPU, memory, storage and downstream evaluation.
+  The reported gain is for training steps, not total job time or cost. The two 8k labels describe the same
+  batch of one, counted once. The counted run (competition/result.json, Hugging Face Jobs, 2.2 hours) made 76 launches: 42 counted, 2 warm-ups, 20
   base launches searching the largest batch, and 12 at 16,384 and 32,768 tokens, which fit neither commit on one card.
   run.minutes is derived from it: about 2.4 minutes of model download and data before the first launch, and about 1.6
   minutes for one launch at 8,192 tokens. Against the base, the step-1 loss moved by at most 0.40% (1,024 tokens,
@@ -258,7 +274,7 @@ notes: >-           # free form: anything else the judges should know
   on one B200 (Modal). The grouped GEMM, measured as one commit on 7a47510d before it moved onto 857baeeb as 4d83882b,
   gave 1.506x and 1.053x over 7a47510d. In its own counted run (HF job 6b149abe), whose base rates agree within 0.8%
   with those of 857baeeb's counted run (HF job 6b1448a7, the same sweep), 4d83882b ran 1.08x to 1.72x as fast per
-  point as 857baeeb, the most at 1,024 and 2,048 tokens and batch 1. The submitted head, 98d34008, follows 4d83882b by
+  point as 857baeeb, the most at 1,024 and 2,048 tokens and batch 1. The measured revision, 98d34008, follows 4d83882b by
   three commits: a CPU test that now skips without a cached tokenizer (00c9b225), the weightless RMSNorms taken off
   the Liger specs, whose registry golden lies under tests/common, which a rerun checks from outside (0a815449), and
   the same torch call made from Inkling 2's own patches (98d34008). From 2,048 tokens on, the losses and gradient
@@ -272,10 +288,10 @@ notes: >-           # free form: anything else the judges should know
   the 110 one-GPU rows of tests/gpu that reach a grouped GEMM, build a tiny MoE model or test Inkling 2's kernels
   pass, and on 98d34008 the attention residual and message gate kernel tests pass on one RTX 5090. 15 of the other 17
   fail on 857baeeb as well: DeepGEMM's mxfp8 and mxfp4 recipes, which this GPU lacks, three checks of torch's grouped
-  GEMM tiles, and 12 rows of test_family_packing_isolation.py. The last two are under limitations. competition/result-
-  data-processing.json is the counted run of inkling2-small-data-processing-cpu16 on 4180d5c4, the last commit of the
+  GEMM tiles, and 12 rows of test_family_packing_isolation.py. The last two are under limitations. We did not repeat the full suite on 98d34008.
+  competition/result-data-processing.json is the counted run of inkling2-small-data-processing-cpu16 on 4180d5c4, the last commit of the
   bake work: 3,923.4 to 33,978.9 rows/s, 8.66x, 5 repeats a side, CPUs 0-15 of a Hugging Face Jobs node, every check
-  ok. It was not rerun on the submitted head. The two tokenizer commits after it change the encode only for a
+  ok. It was not rerun on 98d34008 or later commits. The two tokenizer commits after it change the encode only for a
   tokenizer with an NFC normalizer or Gemma 4's split, which Inkling 2's tokenizer does not have, and the step-time
   commits do not touch the bake. Inkling-2-Mini ships the same tokenizer files as Inkling-2-Small (the same SHA-256 on
   the Hub), so a Mini bake runs the same code on the same tokenizer.
